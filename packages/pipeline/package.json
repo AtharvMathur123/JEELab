@@ -17,6 +17,7 @@
     "@google/genai": "^1.0.0",
     "@jeelab/sandbox-orchestrator": "*",
     "@jeelab/shared": "*",
+    "@resvg/resvg-js": "^2.6.2",
     "bullmq": "^5.40.0",
     "dotenv": "^16.4.7",
     "ioredis": "^5.4.2",

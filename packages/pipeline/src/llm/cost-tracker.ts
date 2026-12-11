@@ -32,6 +32,19 @@ export interface ModelPricingRates {
  * Used to enforce Section 5 Rule 5 per-question and per-batch cost caps.
  */
 export const GEMINI_MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingRates> = {
+  'gemini-3.1-pro-preview': {
+    inputPerMillionUsd: 2.0,
+    outputPerMillionUsd: 12.0,
+  },
+  'gemini-3.8-flash': {
+    // Introductory global rate through 2026-12-31 ($1.50/$7.50 standard starting 2027-01-01)
+    inputPerMillionUsd: 0.75,
+    outputPerMillionUsd: 3.75,
+  },
+  'gemini-3.5-flash-lite': {
+    inputPerMillionUsd: 0.3,
+    outputPerMillionUsd: 2.5,
+  },
   'gemini-2.5-pro': {
     inputPerMillionUsd: 1.25,
     outputPerMillionUsd: 10.0,
@@ -56,7 +69,10 @@ const DEFAULT_FALLBACK_PRICING: ModelPricingRates = {
 };
 
 export function resolveModelPricing(model: string): ModelPricingRates {
-  const normalized = model.replace(/^models\//, '').toLowerCase();
+  const normalized = model
+    .trim()
+    .replace(/^(?:models\/|publishers\/[^/]+\/models\/)/i, '')
+    .toLowerCase();
   if (normalized in GEMINI_MODEL_PRICING_USD_PER_1M) {
     return GEMINI_MODEL_PRICING_USD_PER_1M[normalized]!;
   }

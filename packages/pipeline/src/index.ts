@@ -1,7 +1,11 @@
 export {
   loadPipelineEnv,
   requireGeminiApiKey,
+  requireVertexConfig,
+  type OptionalVertexAiConfig,
   type PipelineEnv,
+  type VertexAiConfig,
+  type VertexConfigEnvInput,
 } from './config/env.js';
 
 export {
@@ -91,6 +95,7 @@ export {
 
 export {
   createGeminiProviders,
+  supportsCustomTemperature,
   type CreateGeminiProvidersOptions,
   type GeminiModelsConfig,
   type GoogleGenAIClientLike,

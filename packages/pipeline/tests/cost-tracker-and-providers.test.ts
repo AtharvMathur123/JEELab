@@ -2,7 +2,24 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const googleGenAiConstructorSpy = vi.hoisted(() => vi.fn());
+
+vi.mock('@google/genai', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@google/genai')>();
+  class SpyGoogleGenAI extends actual.GoogleGenAI {
+    constructor(opts: ConstructorParameters<typeof actual.GoogleGenAI>[0]) {
+      googleGenAiConstructorSpy(opts);
+      super(opts);
+    }
+  }
+  return {
+    ...actual,
+    GoogleGenAI: SpyGoogleGenAI,
+  };
+});
+
 import {
   EMBEDDING_DIMENSIONS,
   EMBEDDING_MODEL,
@@ -16,7 +33,10 @@ import {
   createDeterministicEmbedding,
   createGeminiProviders,
   createMockProviders,
+  loadPipelineEnv,
   requireGeminiApiKey,
+  requireVertexConfig,
+  supportsCustomTemperature,
   type GoogleGenAIClientLike,
 } from '../src/index.js';
 import {
@@ -46,6 +66,49 @@ describe('QuestionCostTracker (Section 5 Rule 5 per-question token & USD cap)', 
     });
     // 0.30 + 2.50 = 2.80 USD
     expect(flashCost).toBeCloseTo(2.8, 6);
+
+    const flash38Cost = calculateTokenCostUsd('gemini-3.8-flash', {
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      totalTokens: 2_000_000,
+    });
+    // 0.75 + 3.75 = 4.50 USD
+    expect(flash38Cost).toBeCloseTo(4.5, 6);
+
+    const pro31Cost = calculateTokenCostUsd('gemini-3.1-pro-preview', {
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      totalTokens: 1_500_000,
+    });
+    // 2.00 + 0.5 * 12.00 = 8.00 USD
+    expect(pro31Cost).toBeCloseTo(8.0, 6);
+
+    const flashLite35Cost = calculateTokenCostUsd('gemini-3.5-flash-lite', {
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      totalTokens: 2_000_000,
+    });
+    // 0.30 + 2.50 = 2.80 USD
+    expect(flashLite35Cost).toBeCloseTo(2.8, 6);
+
+    const embeddingCost = calculateTokenCostUsd('gemini-embedding-001', {
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      totalTokens: 1_000_000,
+    });
+    // 0.15 + 0.00 = 0.15 USD
+    expect(embeddingCost).toBeCloseTo(0.15, 6);
+
+    const vertexPrefixedCost = calculateTokenCostUsd(
+      'publishers/google/models/gemini-3.8-flash',
+      {
+        inputTokens: 200_000,
+        outputTokens: 100_000,
+        totalTokens: 300_000,
+      },
+    );
+    // 0.2 * 0.75 + 0.1 * 3.75 = 0.15 + 0.375 = 0.525 USD
+    expect(vertexPrefixedCost).toBeCloseTo(0.525, 6);
 
     const questionId = randomUUID();
     const tracker = new QuestionCostTracker({
@@ -130,7 +193,11 @@ describe('QuestionCostTracker (Section 5 Rule 5 per-question token & USD cap)', 
   });
 });
 
-describe('GeminiProvider adapter (@google/genai single GEMINI_API_KEY)', () => {
+describe('GeminiProvider adapter (@google/genai GEMINI_API_KEY & Vertex AI ADC)', () => {
+  beforeEach(() => {
+    googleGenAiConstructorSpy.mockClear();
+  });
+
   it('uses @google/genai exclusively and rejects missing or placeholder GEMINI_API_KEY', () => {
     const src = readFileSync(GEMINI_PROVIDER_PATH, 'utf8');
     expect(src).toContain("from '@google/genai'");
@@ -155,7 +222,183 @@ describe('GeminiProvider adapter (@google/genai single GEMINI_API_KEY)', () => {
     ).toThrow(/distinct Solver A and Solver B/);
   });
 
-  it('routes Solver A/B, VLM (multimodal SVG), Judge, and gemini-embedding-001 (1536 dims) with cost tracking', async () => {
+  it('supports Vertex AI ADC initialization without GEMINI_API_KEY and rejects missing GOOGLE_CLOUD_PROJECT', () => {
+    const defaultEnv = loadPipelineEnv({});
+    expect(defaultEnv.GOOGLE_GENAI_USE_VERTEXAI).toBe(false);
+    expect(defaultEnv.GOOGLE_CLOUD_PROJECT).toBeUndefined();
+    expect(defaultEnv.GOOGLE_CLOUD_LOCATION).toBe('global');
+    expect(() => requireVertexConfig(defaultEnv)).not.toThrow();
+    expect(requireVertexConfig(defaultEnv)).toEqual({
+      project: undefined,
+      location: 'global',
+    });
+
+    const falseFlagEnv = loadPipelineEnv({
+      GOOGLE_GENAI_USE_VERTEXAI: 'false',
+    });
+    expect(falseFlagEnv.GOOGLE_GENAI_USE_VERTEXAI).toBe(false);
+
+    const vertexEnvMissingProject = loadPipelineEnv({
+      GOOGLE_GENAI_USE_VERTEXAI: '1',
+    });
+    expect(vertexEnvMissingProject.GOOGLE_GENAI_USE_VERTEXAI).toBe(true);
+    expect(() => requireVertexConfig(vertexEnvMissingProject)).toThrow(
+      /GOOGLE_CLOUD_PROJECT/,
+    );
+    expect(() =>
+      createGeminiProviders({ env: vertexEnvMissingProject }),
+    ).toThrow(/GOOGLE_CLOUD_PROJECT/);
+    expect(() =>
+      createGeminiProviders({
+        vertexai: true,
+        env: defaultEnv,
+      }),
+    ).toThrow(/GOOGLE_CLOUD_PROJECT/);
+    expect(() =>
+      requireVertexConfig({
+        GOOGLE_GENAI_USE_VERTEXAI: true,
+        GOOGLE_CLOUD_PROJECT: 'your_gcp_project_id',
+        GOOGLE_CLOUD_LOCATION: 'global',
+      }),
+    ).toThrow(/GOOGLE_CLOUD_PROJECT/);
+
+    const vertexEnv = loadPipelineEnv({
+      GOOGLE_GENAI_USE_VERTEXAI: 'true',
+      GOOGLE_CLOUD_PROJECT: 'jeelab-vertex-prod',
+    });
+    expect(vertexEnv.GEMINI_API_KEY).toBeUndefined();
+    expect(requireVertexConfig(vertexEnv)).toEqual({
+      project: 'jeelab-vertex-prod',
+      location: 'global',
+    });
+
+    const vertexProviders = createGeminiProviders({ env: vertexEnv });
+    expect(vertexProviders.generator.model).toBe('gemini-2.5-pro');
+    expect(googleGenAiConstructorSpy).toHaveBeenCalledWith({
+      vertexai: true,
+      project: 'jeelab-vertex-prod',
+      location: 'global',
+    });
+
+    googleGenAiConstructorSpy.mockClear();
+    createGeminiProviders({
+      env: defaultEnv,
+      vertexai: true,
+      project: 'override-project',
+      location: 'us-central1',
+    });
+    expect(googleGenAiConstructorSpy).toHaveBeenCalledWith({
+      vertexai: true,
+      project: 'override-project',
+      location: 'us-central1',
+    });
+
+    googleGenAiConstructorSpy.mockClear();
+    createGeminiProviders({
+      env: loadPipelineEnv({
+        GOOGLE_GENAI_USE_VERTEXAI: 'false',
+        GEMINI_API_KEY: 'live-api-key',
+      }),
+    });
+    expect(googleGenAiConstructorSpy).toHaveBeenCalledWith({
+      apiKey: 'live-api-key',
+    });
+  });
+
+  it('omits temperature config for gemini-3.5-*, gemini-3.6-*, gemini-3.8-*, and gemini-4-* models while keeping it for 2.5 and 3.1', async () => {
+    expect(supportsCustomTemperature('gemini-2.5-pro')).toBe(true);
+    expect(supportsCustomTemperature('gemini-3.1-pro-preview')).toBe(true);
+    expect(supportsCustomTemperature('gemini-3.5-flash-lite')).toBe(false);
+    expect(supportsCustomTemperature('gemini-3.6-flash')).toBe(false);
+    expect(supportsCustomTemperature('gemini-3.8-flash')).toBe(false);
+    expect(supportsCustomTemperature('gemini-4-pro')).toBe(false);
+    expect(supportsCustomTemperature('gemini-4.0-flash')).toBe(false);
+
+    const calls: Array<{ model: string; config?: Record<string, unknown> }> = [];
+    const generateContentSpy = vi.fn(
+      async (params: { model: string; contents: unknown; config?: Record<string, unknown> }) => {
+        calls.push({ model: params.model, config: params.config });
+        const instruction = String(params.config?.systemInstruction ?? '');
+        if (instruction.includes('SOLVER_A')) {
+          return {
+            text: JSON.stringify(
+              createMockSolverPayload({ solver_id: 'solver_a', model: params.model }),
+            ),
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+          };
+        }
+        if (instruction.includes('SOLVER_B')) {
+          return {
+            text: JSON.stringify(
+              createMockSolverPayload({ solver_id: 'solver_b', model: params.model }),
+            ),
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+          };
+        }
+        return {
+          text: JSON.stringify({
+            quality_score: 9,
+            syllabus_verified: true,
+            detected_banned_topics: [],
+            multi_concept_depth_score: 9,
+            distractor_quality_score: 8.5,
+            passed: true,
+            rationale: 'Valid.',
+          }),
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+        };
+      },
+    );
+
+    const providers = createGeminiProviders({
+      client: {
+        models: {
+          generateContent: generateContentSpy,
+          embedContent: vi.fn(),
+        },
+      },
+      models: {
+        generator: 'gemini-3.1-pro-preview',
+        solverA: 'gemini-3.8-flash',
+        solverB: 'gemini-3.5-flash-lite',
+        vlm: 'gemini-3.6-flash',
+        judge: 'gemini-4-pro',
+      },
+    });
+
+    const solveInput = createMockBlindSolveInput();
+    await providers.solverA.solveBlind(solveInput);
+    await providers.solverB.solveBlind(solveInput);
+    await providers.judge.evaluateQualityAndSyllabus({
+      questionId: solveInput.questionId,
+      draft: createMockQuestionDraft(),
+    });
+
+    expect(calls).toHaveLength(3);
+    for (const call of calls) {
+      expect(call.config).toBeDefined();
+      expect('temperature' in (call.config ?? {})).toBe(false);
+    }
+
+    const providers31 = createGeminiProviders({
+      client: {
+        models: {
+          generateContent: generateContentSpy,
+          embedContent: vi.fn(),
+        },
+      },
+      models: {
+        solverA: 'gemini-3.1-pro-preview',
+        solverB: 'gemini-2.5-flash',
+      },
+    });
+    await providers31.solverA.solveBlind(solveInput);
+    const pro31Call = calls.at(-1);
+    expect(pro31Call?.model).toBe('gemini-3.1-pro-preview');
+    expect(pro31Call?.config?.temperature).toBe(0.1);
+  });
+
+  it('routes Solver A/B, VLM (PNG rasterization from SVG), Judge, and gemini-embedding-001 (1536 dims) with cost tracking', async () => {
     const questionId = randomUUID();
     const tracker = new QuestionCostTracker({
       questionId,
@@ -258,11 +501,34 @@ describe('GeminiProvider adapter (@google/genai single GEMINI_API_KEY)', () => {
     );
     expect(vlmRes.data.passed).toBe(true);
 
-    // Confirm VLM passed inline SVG payload in contents
+    // Confirm VLM rasterized SVG to PNG bytes and sent mimeType 'image/png'
     const vlmCall = generateContentSpy.mock.calls.find((c) =>
       Array.isArray(c[0].contents),
     );
     expect(vlmCall).toBeDefined();
+    const contentsArray = vlmCall?.[0].contents as Array<{
+      text?: string;
+      inlineData?: { mimeType: string; data: string };
+    }>;
+    expect(contentsArray).toHaveLength(2);
+    const inlineData = contentsArray[1]?.inlineData;
+    expect(inlineData?.mimeType).toBe('image/png');
+    expect(typeof inlineData?.data).toBe('string');
+    const pngBytes = Buffer.from(inlineData!.data, 'base64');
+    // PNG magic signature: 89 50 4E 47 0D 0A 1A 0A
+    expect(pngBytes.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+
+    // Reject empty/invalid SVG markup cleanly with PermanentLlmError
+    await expect(
+      providers.vlm.verifyDiagramConsistency({
+        questionId,
+        statement: solveInput.statement,
+        sub_branch: 'physics',
+        diagramSvg: '<not-valid-svg>',
+      }),
+    ).rejects.toBeInstanceOf(PermanentLlmError);
 
     const judgeRes = await providers.judge.evaluateQualityAndSyllabus(
       { questionId, draft: createMockQuestionDraft() },

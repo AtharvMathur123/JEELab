@@ -1,4 +1,5 @@
 import { GoogleGenAI, type ContentListUnion } from '@google/genai';
+import { Resvg } from '@resvg/resvg-js';
 import { z } from 'zod';
 import {
   EMBEDDING_DIMENSIONS,
@@ -14,7 +15,12 @@ import {
   VlmConsistencyVerdictSchema,
   type QuestionDraft,
 } from '@jeelab/shared';
-import { loadPipelineEnv, requireGeminiApiKey, type PipelineEnv } from '../config/env.js';
+import {
+  loadPipelineEnv,
+  requireGeminiApiKey,
+  requireVertexConfig,
+  type PipelineEnv,
+} from '../config/env.js';
 import { isTransientError } from '../config/queues.js';
 import {
   QuestionBudgetExceededError,
@@ -95,6 +101,9 @@ export interface GeminiModelsConfig {
 
 export interface CreateGeminiProvidersOptions {
   apiKey?: string;
+  vertexai?: boolean;
+  project?: string;
+  location?: string;
   env?: PipelineEnv;
   client?: GoogleGenAIClientLike;
   models?: Partial<GeminiModelsConfig>;
@@ -215,6 +224,41 @@ function parseJsonResponse<T>(rawText: string | undefined, schema: z.ZodType<T>,
   return validated.data;
 }
 
+const TEMPERATURE_DISALLOWED_MODEL_PATTERN =
+  /^(?:models\/|publishers\/[^/]+\/models\/)?gemini-(?:3\.5|3\.6|3\.8|4(?:\.\d+)?)(?:-|$)/i;
+
+/**
+ * Gemini 3.5+, 3.6+, 3.8+, and 4+ models reject or deprecate custom temperature values.
+ */
+export function supportsCustomTemperature(model: string): boolean {
+  return !TEMPERATURE_DISALLOWED_MODEL_PATTERN.test(model.trim());
+}
+
+function rasterizeSvgToPngBase64(diagramSvg: string): string {
+  const trimmed = diagramSvg.trim();
+  if (trimmed.length === 0) {
+    throw new PermanentLlmError('Diagram SVG must not be empty for VLM verification');
+  }
+
+  const normalizedSvg = /<svg\b[^>]*\bxmlns\s*=/i.test(trimmed)
+    ? trimmed
+    : trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+
+  try {
+    const resvg = new Resvg(normalizedSvg, {
+      background: '#ffffff',
+    });
+    const pngBytes = resvg.render().asPng();
+    return Buffer.from(pngBytes).toString('base64');
+  } catch (error) {
+    throw new PermanentLlmError(
+      `Failed to rasterize SVG diagram to PNG for VLM verification: ${(error as Error).message}`,
+      undefined,
+      error,
+    );
+  }
+}
+
 async function callStructuredGemini<T>(params: {
   client: GoogleGenAIClientLike;
   model: string;
@@ -229,17 +273,21 @@ async function callStructuredGemini<T>(params: {
   const { client, model, role, stage, systemInstruction, contents, schema, ctx } = params;
   ctx?.costTracker?.assertCanProceed(ctx.estimatedTokens ?? 0);
 
+  const config: Record<string, unknown> = {
+    systemInstruction,
+    responseMimeType: 'application/json',
+  };
+  if (supportsCustomTemperature(model)) {
+    config.temperature = params.temperature ?? 0.2;
+  }
+
   const startedAt = Date.now();
   let response: Awaited<ReturnType<GoogleGenAIModelsLike['generateContent']>>;
   try {
     response = await client.models.generateContent({
       model,
       contents,
-      config: {
-        systemInstruction,
-        temperature: params.temperature ?? 0.2,
-        responseMimeType: 'application/json',
-      },
+      config,
     });
   } catch (error) {
     mapGeminiError(error, role, model);
@@ -272,18 +320,35 @@ async function callStructuredGemini<T>(params: {
 }
 
 /**
- * Creates the full suite of JEE v2 providers authenticated exclusively via
- * `@google/genai` and a single `GEMINI_API_KEY`.
+ * Creates the full suite of JEE v2 providers authenticated via `@google/genai`
+ * using either Vertex AI ADC (`GOOGLE_GENAI_USE_VERTEXAI=true`) or a single
+ * `GEMINI_API_KEY`.
  */
 export function createGeminiProviders(
   options: CreateGeminiProvidersOptions = {},
 ): PipelineProviders {
   const env = options.env ?? loadPipelineEnv();
-  const client: GoogleGenAIClientLike =
-    options.client ??
-    new GoogleGenAI({
+  const useVertexAi = options.vertexai ?? env.GOOGLE_GENAI_USE_VERTEXAI;
+
+  let client: GoogleGenAIClientLike;
+  if (options.client) {
+    client = options.client;
+  } else if (useVertexAi) {
+    const vertex = requireVertexConfig({
+      GOOGLE_GENAI_USE_VERTEXAI: true,
+      GOOGLE_CLOUD_PROJECT: options.project ?? env.GOOGLE_CLOUD_PROJECT,
+      GOOGLE_CLOUD_LOCATION: options.location ?? env.GOOGLE_CLOUD_LOCATION,
+    });
+    client = new GoogleGenAI({
+      vertexai: true,
+      project: vertex.project,
+      location: vertex.location,
+    });
+  } else {
+    client = new GoogleGenAI({
       apiKey: requireGeminiApiKey(options.apiKey ?? env.GEMINI_API_KEY),
     });
+  }
 
   const models: GeminiModelsConfig = {
     generator: options.models?.generator ?? env.GEMINI_GENERATOR_MODEL,
@@ -404,8 +469,9 @@ export function createGeminiProviders(
 
   const vlm: VlmLlmProvider = {
     model: models.vlm,
-    verifyDiagramConsistency(input: VlmVerifyInput, ctx?: LlmCallContext) {
-      const svgBase64 = Buffer.from(input.diagramSvg, 'utf8').toString('base64');
+    async verifyDiagramConsistency(input: VlmVerifyInput, ctx?: LlmCallContext) {
+      ctx?.costTracker?.assertCanProceed(ctx.estimatedTokens ?? 0);
+      const pngBase64 = rasterizeSvgToPngBase64(input.diagramSvg);
       return callStructuredGemini({
         client,
         model: models.vlm,
@@ -426,8 +492,8 @@ export function createGeminiProviders(
           },
           {
             inlineData: {
-              mimeType: 'image/svg+xml',
-              data: svgBase64,
+              mimeType: 'image/png',
+              data: pngBase64,
             },
           },
         ],
