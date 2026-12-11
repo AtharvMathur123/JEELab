@@ -129,36 +129,22 @@ function buildRdkitSandboxInput(
 }
 
 /**
- * Stage 2 Route B (`rdkitWorker`) for Organic Chemistry.
- * Executes `Chem.SanitizeMol`, `AllChem.ReactionFromSmarts`, and capped
- * `Chem.AssignCIPLabels(..., maxRecursiveIterations <= 100)` inside the hardened
- * RDKit Docker sandbox BEFORE wrapping problem prose.
+ * Executes RDKit sandbox verification on an already-generated `VerificationModelSpec`
+ * and wraps problem prose ONLY after sanitization, reaction smarts, and capped CIP pass.
  */
-export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWorkerResult> {
-  const composition = IdeationCompositionSchema.parse(input.composition);
-  if (
-    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rdkit' ||
-    composition.verification_route !== 'rdkit'
-  ) {
-    throw new RdkitVerificationError(
-      `rdkitWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
-      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
-    );
-  }
-
-  const cipCap = validateCipCap(input.maxRecursiveIterations);
-
-  // 1. Generate SMILES / reaction model specification BEFORE prose wrapping
-  const modelRes = await input.providers.generator.generateVerificationModel(
-    { composition },
-    {
-      questionId: composition.questionId,
-      batchId: composition.batchId,
-      stage: 'stage2_code_model',
-      costTracker: input.costTracker,
-    },
-  );
-  const modelSpec = modelRes.data;
+export async function executeRdkitModelVerificationAndWrapProse(params: {
+  composition: IdeationComposition;
+  modelSpec: VerificationModelSpec;
+  modelMeta?: LlmResponseMetadata;
+  providers: Pick<PipelineProviders, 'generator'>;
+  costTracker?: QuestionCostTracker;
+  runRdkitSandbox?: typeof runRdkitSandbox;
+  maxRecursiveIterations?: number;
+  sandboxOptions?: SandboxExecutionOptions;
+}): Promise<RdkitWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(params.composition);
+  const { modelSpec } = params;
+  const cipCap = validateCipCap(params.maxRecursiveIterations);
 
   if (modelSpec.verification_route !== 'rdkit') {
     throw new RdkitVerificationError(
@@ -167,10 +153,10 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
     );
   }
 
-  // 2. Hardened RDKit Docker sandbox execution BEFORE prose wrapping
+  // Hardened RDKit Docker sandbox execution BEFORE prose wrapping
   const sandboxInput = buildRdkitSandboxInput(modelSpec, cipCap);
-  const executeRdkit = input.runRdkitSandbox ?? runRdkitSandbox;
-  const rawSandboxResult = await executeRdkit(sandboxInput, input.sandboxOptions);
+  const executeRdkit = params.runRdkitSandbox ?? runRdkitSandbox;
+  const rawSandboxResult = await executeRdkit(sandboxInput, params.sandboxOptions);
 
   if (!rawSandboxResult.ok) {
     throw new RdkitVerificationError(
@@ -210,8 +196,8 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
 
   const renderedSvg = rawSandboxResult.diagram_svg ?? rawSandboxResult.reaction_svg ?? null;
 
-  // 3. Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
-  const proseRes = await input.providers.generator.wrapVerifiedProblemProse(
+  // Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
+  const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
     {
       composition,
       modelSpec,
@@ -222,7 +208,7 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
       questionId: composition.questionId,
       batchId: composition.batchId,
       stage: 'stage2_prose_wrap',
-      costTracker: input.costTracker,
+      costTracker: params.costTracker,
     },
   );
 
@@ -257,7 +243,7 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
       distractors_verified: rawSandboxResult.distractors_verified ?? true,
       has_diagram_svg: Boolean(renderedSvg),
       container_name: rawSandboxResult.containerName,
-      generator_model: modelRes.meta.model,
+      generator_model: params.modelMeta?.model ?? params.providers.generator.model,
     },
   });
 
@@ -268,6 +254,50 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
     modelSpec,
     sandboxOutput: rawSandboxResult,
     gateLog,
-    llmCalls: [modelRes.meta, proseRes.meta],
+    llmCalls: params.modelMeta ? [params.modelMeta, proseRes.meta] : [proseRes.meta],
   };
+}
+
+/**
+ * Stage 2 Route B (`rdkitWorker`) for Organic Chemistry.
+ * Executes `Chem.SanitizeMol`, `AllChem.ReactionFromSmarts`, and capped
+ * `Chem.AssignCIPLabels(..., maxRecursiveIterations <= 100)` inside the hardened
+ * RDKit Docker sandbox BEFORE wrapping problem prose.
+ */
+export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(input.composition);
+  if (
+    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rdkit' ||
+    composition.verification_route !== 'rdkit'
+  ) {
+    throw new RdkitVerificationError(
+      `rdkitWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
+    );
+  }
+
+  validateCipCap(input.maxRecursiveIterations);
+
+  // 1. Generate SMILES / reaction model specification BEFORE prose wrapping
+  const modelRes = await input.providers.generator.generateVerificationModel(
+    { composition },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_code_model',
+      costTracker: input.costTracker,
+    },
+  );
+
+  // 2 & 3. Sandbox verification + prose wrapping
+  return executeRdkitModelVerificationAndWrapProse({
+    composition,
+    modelSpec: modelRes.data,
+    modelMeta: modelRes.meta,
+    providers: input.providers,
+    costTracker: input.costTracker,
+    runRdkitSandbox: input.runRdkitSandbox,
+    maxRecursiveIterations: input.maxRecursiveIterations,
+    sandboxOptions: input.sandboxOptions,
+  });
 }

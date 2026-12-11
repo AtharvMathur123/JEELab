@@ -94,34 +94,21 @@ function assertDeclaredConstantsPreserved(
 }
 
 /**
- * Stage 2 Route A (`sympyWorker`) for Physics, Mathematics, and Physical Chemistry.
- * Enforces Section 5 Rules 2 & 4: executes the code-first SymPy script inside the
- * hardened Docker sandbox BEFORE calling prose wrapping, failing hard on any error,
- * equivalent distractors, missing physical constants, or invalid tolerance bounds.
+ * Executes SymPy sandbox verification on an already-generated `VerificationModelSpec`
+ * and wraps problem prose ONLY after the sandbox passes with verified distractors,
+ * constants, and numerical tolerances.
  */
-export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWorkerResult> {
-  const composition = IdeationCompositionSchema.parse(input.composition);
-  if (
-    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'sympy' ||
-    composition.verification_route !== 'sympy'
-  ) {
-    throw new SympyVerificationError(
-      `sympyWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
-      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
-    );
-  }
-
-  // 1. Code-first modeling (NO prose written yet)
-  const modelRes = await input.providers.generator.generateVerificationModel(
-    { composition },
-    {
-      questionId: composition.questionId,
-      batchId: composition.batchId,
-      stage: 'stage2_code_model',
-      costTracker: input.costTracker,
-    },
-  );
-  const modelSpec = modelRes.data;
+export async function executeSympyModelVerificationAndWrapProse(params: {
+  composition: IdeationComposition;
+  modelSpec: VerificationModelSpec;
+  modelMeta?: LlmResponseMetadata;
+  providers: Pick<PipelineProviders, 'generator'>;
+  costTracker?: QuestionCostTracker;
+  runSympySandbox?: typeof runSympySandbox;
+  sandboxOptions?: SandboxExecutionOptions;
+}): Promise<SympyWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(params.composition);
+  const { modelSpec } = params;
 
   if (modelSpec.verification_route !== 'sympy') {
     throw new SympyVerificationError(
@@ -138,7 +125,7 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
     NumericalToleranceSchema.parse(modelSpec.numerical_tolerance);
   }
 
-  // 2. Hardened SymPy Docker sandbox verification BEFORE prose wrapping
+  // Hardened SymPy Docker sandbox verification BEFORE prose wrapping
   const sandboxInput: SympySandboxInput = {
     script: modelSpec.verification_script,
     question_type: modelSpec.question_type,
@@ -153,8 +140,8 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
       : {}),
   };
 
-  const executeSympy = input.runSympySandbox ?? runSympySandbox;
-  const rawSandboxResult = await executeSympy(sandboxInput, input.sandboxOptions);
+  const executeSympy = params.runSympySandbox ?? runSympySandbox;
+  const rawSandboxResult = await executeSympy(sandboxInput, params.sandboxOptions);
 
   if (!rawSandboxResult.ok) {
     throw new SympyVerificationError(
@@ -203,8 +190,8 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
     });
   }
 
-  // 3. Prose wrapping ONLY after sandbox passes with verified distractors, constants & tolerance
-  const proseRes = await input.providers.generator.wrapVerifiedProblemProse(
+  // Prose wrapping ONLY after sandbox passes with verified distractors, constants & tolerance
+  const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
     {
       composition,
       modelSpec,
@@ -215,7 +202,7 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
       questionId: composition.questionId,
       batchId: composition.batchId,
       stage: 'stage2_prose_wrap',
-      costTracker: input.costTracker,
+      costTracker: params.costTracker,
     },
   );
 
@@ -271,7 +258,7 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
       tolerance_verified: rawSandboxResult.tolerance_verified ?? true,
       sanity_verified: rawSandboxResult.sanity_verified ?? true,
       container_name: rawSandboxResult.containerName,
-      generator_model: modelRes.meta.model,
+      generator_model: params.modelMeta?.model ?? params.providers.generator.model,
     },
   });
 
@@ -282,6 +269,47 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
     modelSpec,
     sandboxOutput: rawSandboxResult,
     gateLog,
-    llmCalls: [modelRes.meta, proseRes.meta],
+    llmCalls: params.modelMeta ? [params.modelMeta, proseRes.meta] : [proseRes.meta],
   };
+}
+
+/**
+ * Stage 2 Route A (`sympyWorker`) for Physics, Mathematics, and Physical Chemistry.
+ * Enforces Section 5 Rules 2 & 4: executes the code-first SymPy script inside the
+ * hardened Docker sandbox BEFORE calling prose wrapping, failing hard on any error,
+ * equivalent distractors, missing physical constants, or invalid tolerance bounds.
+ */
+export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(input.composition);
+  if (
+    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'sympy' ||
+    composition.verification_route !== 'sympy'
+  ) {
+    throw new SympyVerificationError(
+      `sympyWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
+    );
+  }
+
+  // 1. Code-first modeling (NO prose written yet)
+  const modelRes = await input.providers.generator.generateVerificationModel(
+    { composition },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_code_model',
+      costTracker: input.costTracker,
+    },
+  );
+
+  // 2 & 3. Sandbox verification + prose wrapping
+  return executeSympyModelVerificationAndWrapProse({
+    composition,
+    modelSpec: modelRes.data,
+    modelMeta: modelRes.meta,
+    providers: input.providers,
+    costTracker: input.costTracker,
+    runSympySandbox: input.runSympySandbox,
+    sandboxOptions: input.sandboxOptions,
+  });
 }

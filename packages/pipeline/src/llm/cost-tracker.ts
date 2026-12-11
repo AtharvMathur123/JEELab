@@ -118,6 +118,10 @@ export interface QuestionCostTrackerOptions {
   questionId: string;
   maxTokens?: number;
   maxCostUsd?: number;
+  initialInputTokens?: number;
+  initialOutputTokens?: number;
+  initialTokensUsed?: number;
+  initialCostUsd?: number;
 }
 
 export const DEFAULT_PER_QUESTION_MAX_TOKENS = 120_000;
@@ -142,8 +146,30 @@ export class QuestionCostTracker {
     this.questionId = options.questionId;
     this.maxTokens = options.maxTokens ?? DEFAULT_PER_QUESTION_MAX_TOKENS;
     this.maxCostUsd = options.maxCostUsd ?? DEFAULT_PER_QUESTION_MAX_COST_USD;
+    this.totalInputTokens = Math.max(0, Math.trunc(options.initialInputTokens ?? 0));
+    this.totalOutputTokens = Math.max(0, Math.trunc(options.initialOutputTokens ?? 0));
+    this.totalTokensUsed = Math.max(
+      0,
+      Math.trunc(
+        options.initialTokensUsed ?? this.totalInputTokens + this.totalOutputTokens,
+      ),
+    );
+    this.estimatedCostUsd = roundUsd(Math.max(0, options.initialCostUsd ?? 0));
 
     QuestionCostBudgetSchema.parse(this.getSnapshot());
+  }
+
+  static fromSnapshot(snapshot: QuestionCostBudget): QuestionCostTracker {
+    const parsed = QuestionCostBudgetSchema.parse(snapshot);
+    return new QuestionCostTracker({
+      questionId: parsed.questionId,
+      maxTokens: parsed.maxTokens,
+      maxCostUsd: parsed.maxCostUsd,
+      initialInputTokens: parsed.totalInputTokens,
+      initialOutputTokens: parsed.totalOutputTokens,
+      initialTokensUsed: parsed.totalTokensUsed,
+      initialCostUsd: parsed.estimatedCostUsd,
+    });
   }
 
   getSnapshot(): QuestionCostBudget {

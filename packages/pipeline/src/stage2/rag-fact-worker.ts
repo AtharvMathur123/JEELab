@@ -54,44 +54,19 @@ export interface RagFactWorkerResult {
 }
 
 /**
- * Stage 2 Route C (`ragFactWorker`) for Inorganic Chemistry.
- * Strictly bypasses Python sandboxes, synthesizes questions grounded in the
- * retrieved NCERT / J.D. Lee chunks, and invokes the Fact-Check Judge to reject
- * hallucinated exceptions or ungrounded chemical trends.
+ * Verifies an already-generated inorganic chemistry draft against the retrieved
+ * NCERT / J.D. Lee chunks using the Fact-Check Judge (no Python sandbox).
  */
-export async function runRagFactWorker(
-  input: RagFactWorkerInput,
-): Promise<RagFactWorkerResult> {
-  const composition = IdeationCompositionSchema.parse(input.composition);
-  if (
-    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rag' ||
-    composition.verification_route !== 'rag'
-  ) {
-    throw new RagFactCheckError(
-      `ragFactWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
-      { failureStage: 'stage2_route_guard' },
-    );
-  }
+export async function verifyRagDraftFacts(params: {
+  composition: IdeationComposition;
+  draft: QuestionDraft;
+  genMeta?: LlmResponseMetadata;
+  providers: Pick<PipelineProviders, 'judge'>;
+  costTracker?: QuestionCostTracker;
+}): Promise<RagFactWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(params.composition);
+  const draft = QuestionDraftSchema.parse(params.draft);
 
-  if (composition.inorganic_chunks.length < 2) {
-    throw new RagFactCheckError(
-      `Inorganic chemistry synthesis requires at least 2 NCERT/JD_Lee chunks, got ${composition.inorganic_chunks.length}`,
-      { failureStage: 'stage2_rag_grounding' },
-    );
-  }
-
-  // 1. Synthesize directly from retrieved NCERT / J.D. Lee chunks (skips Python sandbox)
-  const genRes = await input.providers.generator.generateRagQuestion(
-    { composition },
-    {
-      questionId: composition.questionId,
-      batchId: composition.batchId,
-      stage: 'stage2_rag_synthesis',
-      costTracker: input.costTracker,
-    },
-  );
-
-  const draft = QuestionDraftSchema.parse(genRes.data);
   if (draft.verification_route !== 'rag') {
     throw new RagFactCheckError(
       `Generated inorganic draft verification_route "${draft.verification_route}" does not match "rag"`,
@@ -105,8 +80,8 @@ export async function runRagFactWorker(
     );
   }
 
-  // 2. Fact-Check Judge verifies zero hallucinated exceptions against retrieved chunks
-  const judgeRes = await input.providers.judge.verifyInorganicFacts(
+  // Fact-Check Judge verifies zero hallucinated exceptions against retrieved chunks
+  const judgeRes = await params.providers.judge.verifyInorganicFacts(
     {
       questionId: composition.questionId,
       composition,
@@ -116,7 +91,7 @@ export async function runRagFactWorker(
       questionId: composition.questionId,
       batchId: composition.batchId,
       stage: 'stage2_rag_fact_check',
-      costTracker: input.costTracker,
+      costTracker: params.costTracker,
     },
   );
 
@@ -187,6 +162,54 @@ export async function runRagFactWorker(
     factCheck,
     groundedChunks: composition.inorganic_chunks,
     gateLog,
-    llmCalls: [genRes.meta, judgeRes.meta],
+    llmCalls: params.genMeta ? [params.genMeta, judgeRes.meta] : [judgeRes.meta],
   };
+}
+
+/**
+ * Stage 2 Route C (`ragFactWorker`) for Inorganic Chemistry.
+ * Strictly bypasses Python sandboxes, synthesizes questions grounded in the
+ * retrieved NCERT / J.D. Lee chunks, and invokes the Fact-Check Judge to reject
+ * hallucinated exceptions or ungrounded chemical trends.
+ */
+export async function runRagFactWorker(
+  input: RagFactWorkerInput,
+): Promise<RagFactWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(input.composition);
+  if (
+    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rag' ||
+    composition.verification_route !== 'rag'
+  ) {
+    throw new RagFactCheckError(
+      `ragFactWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      { failureStage: 'stage2_route_guard' },
+    );
+  }
+
+  if (composition.inorganic_chunks.length < 2) {
+    throw new RagFactCheckError(
+      `Inorganic chemistry synthesis requires at least 2 NCERT/JD_Lee chunks, got ${composition.inorganic_chunks.length}`,
+      { failureStage: 'stage2_rag_grounding' },
+    );
+  }
+
+  // 1. Synthesize directly from retrieved NCERT / J.D. Lee chunks (skips Python sandbox)
+  const genRes = await input.providers.generator.generateRagQuestion(
+    { composition },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_rag_synthesis',
+      costTracker: input.costTracker,
+    },
+  );
+
+  // 2. Fact-Check Judge verifies zero hallucinated exceptions against retrieved chunks
+  return verifyRagDraftFacts({
+    composition,
+    draft: genRes.data,
+    genMeta: genRes.meta,
+    providers: input.providers,
+    costTracker: input.costTracker,
+  });
 }

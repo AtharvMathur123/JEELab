@@ -444,7 +444,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/structural-and-similarity-gates.test.ts packages/pipeline/tests/syllabus-and-consistency-gates.test.ts
     ```
 
-- [ ] **Task 3.9: Implement Cost-Bounded 3-Iteration Verifier-Guided Repair Loop**
+- [x] **Task 3.9: Implement Cost-Bounded 3-Iteration Verifier-Guided Repair Loop**
   - Create `stage4/repair-loop.ts` transitioning `draft → repairing`, injecting exact SymPy/RDKit tracebacks, VLM critiques, or Dual-Solver discrepancies back into the generator up to `3` iterations while checking `cost-tracker.ts` before each LLM call.
   - Immediately halts and writes full logs/tracebacks to `validation_disagreements` on budget exhaustion or after 3 failed cycles.
   - **Verify:**
@@ -452,7 +452,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/repair-loop.test.ts
     ```
 
-- [ ] **Task 3.10: Implement Stage 5 Auto-Publisher, Cron Scheduler, Batch Circuit Breaker & Mocked E2E Suite**
+- [x] **Task 3.10: Implement Stage 5 Auto-Publisher, Cron Scheduler, Batch Circuit Breaker & Mocked E2E Suite**
   - Create `stage5/publisher.ts` (writes complete gate proof logs to `validation_gate_logs`, transitions `auto_validated → published`), `stage5/batch-circuit-breaker.ts` (monitors `generation_batches` failure rate and spend, tripping `circuit_breaker_tripped = true` and pausing remaining batch jobs on breach), `stage5/cron-scheduler.ts`, and `workers/job-handlers.ts`.
   - Write `pipeline-e2e.integration.test.ts` running full BullMQ queue hops across all 5 stages with mocked Gemini providers + real Phase 1 Postgres + Phase 2 Docker sandboxes.
   - **Verify:**

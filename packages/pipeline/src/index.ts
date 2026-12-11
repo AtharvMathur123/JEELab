@@ -39,6 +39,15 @@ export {
 } from './workers/bullmq-workers.js';
 
 export {
+  createInMemoryPipelineQuestionStore,
+  createPipelineJobHandlers,
+  createPostgresPipelineQuestionStore,
+  type PipelineJobHandlersDeps,
+  type PipelineJobState,
+  type PipelineQuestionStore,
+} from './workers/job-handlers.js';
+
+export {
   DEFAULT_PER_QUESTION_MAX_COST_USD,
   DEFAULT_PER_QUESTION_MAX_TOKENS,
   GEMINI_MODEL_PRICING_USD_PER_1M,
@@ -119,6 +128,7 @@ export {
 
 export {
   SympyVerificationError,
+  executeSympyModelVerificationAndWrapProse,
   runSympyWorker,
   type SympyWorkerInput,
   type SympyWorkerResult,
@@ -127,6 +137,7 @@ export {
 export {
   MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
   RdkitVerificationError,
+  executeRdkitModelVerificationAndWrapProse,
   runRdkitWorker,
   type RdkitWorkerInput,
   type RdkitWorkerResult,
@@ -135,6 +146,7 @@ export {
 export {
   RagFactCheckError,
   runRagFactWorker,
+  verifyRagDraftFacts,
   type RagFactWorkerInput,
   type RagFactWorkerResult,
 } from './stage2/rag-fact-worker.js';
@@ -221,3 +233,67 @@ export {
   type SolutionConsistencyGateInput,
   type SolutionConsistencyGateOutput,
 } from './stage4/solution-consistency-gate.js';
+
+export {
+  createInMemoryRepairStateStore,
+  createPostgresRepairStateStore,
+  extractRepairFeedback,
+  runRepairLoop,
+  type RepairFeedback,
+  type RepairHaltReason,
+  type RepairLoopResult,
+  type RepairStateStore,
+  type RepairStatusTransitionRecord,
+  type RepairVerificationContext,
+  type RepairVerificationResult,
+  type RepairVerifierFn,
+  type RunRepairLoopInput,
+} from './stage4/repair-loop.js';
+
+export {
+  PublishValidationError,
+  createInMemoryPublisherStore,
+  createPostgresPublisherStore,
+  markQuestionAutoValidated,
+  publishValidatedQuestion,
+  type PgPoolLike,
+  type PublishQuestionInput,
+  type PublishQuestionResult,
+  type PublishTransitionRecord,
+  type PublisherStore,
+} from './stage5/publisher.js';
+
+export {
+  BatchCircuitBreakerError,
+  DEFAULT_MIN_SAMPLES_FOR_FAILURE_RATE,
+  assertBatchHealthy,
+  createInMemoryBatchRepository,
+  createPostgresBatchRepository,
+  evaluateAndTripBatchCircuitBreaker,
+  evaluateBatchThresholds,
+  pauseRemainingBatchJobs,
+  type BatchBreachType,
+  type BatchCircuitBreakerOptions,
+  type BatchCounterDelta,
+  type BatchRepository,
+  type BatchThresholdEvaluation,
+  type CircuitBreakerEvaluationResult,
+  type CreateBatchInput,
+  type PauseRemainingJobsResult,
+} from './stage5/batch-circuit-breaker.js';
+
+export {
+  createInMemoryInventoryDataSource,
+  createPostgresInventoryDataSource,
+  formatInventoryKey,
+  planInventoryReplenishment,
+  runInventoryCronTick,
+  startInventoryCronDaemon,
+  type CronDaemonHandle,
+  type CronDaemonOptions,
+  type CronTickOptions,
+  type CronTickResult,
+  type InventoryDataSource,
+  type InventoryDeficitItem,
+  type InventoryTarget,
+} from './stage5/cron-scheduler.js';
