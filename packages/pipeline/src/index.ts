@@ -1,0 +1,95 @@
+export {
+  loadPipelineEnv,
+  requireGeminiApiKey,
+  type PipelineEnv,
+} from './config/env.js';
+
+export {
+  DEFAULT_JOB_MAX_ATTEMPTS,
+  DEFAULT_MAX_BACKOFF_DELAY_MS,
+  DEFAULT_QUEUE_CONCURRENCY,
+  DEFAULT_TRANSIENT_BACKOFF_DELAY_MS,
+  PIPELINE_QUEUE_NAMES,
+  QUEUE_NAMES,
+  TRANSIENT_HTTP_STATUS_CODES,
+  buildBullmqConnectionOptions,
+  buildDeterministicJobId,
+  closePipelineQueues,
+  computeExponentialBackoffMs,
+  createDefaultJobOptions,
+  createPipelineQueues,
+  createRedisConnection,
+  enqueueBatchStageJobs,
+  enqueueStageJob,
+  isTransientError,
+  type CreatePipelineQueuesOptions,
+  type DeterministicJobIdParams,
+  type PipelineQueueMap,
+  type PipelineQueueName,
+} from './config/queues.js';
+
+export {
+  createPipelineWorkers,
+  wrapTransientAwareHandler,
+  type CreatePipelineWorkersOptions,
+  type PipelineStageHandler,
+  type PipelineStageHandlers,
+  type PipelineWorkerMap,
+  type PipelineWorkerPool,
+} from './workers/bullmq-workers.js';
+
+export {
+  DEFAULT_PER_QUESTION_MAX_COST_USD,
+  DEFAULT_PER_QUESTION_MAX_TOKENS,
+  GEMINI_MODEL_PRICING_USD_PER_1M,
+  QuestionBudgetExceededError,
+  QuestionCostTracker,
+  calculateTokenCostUsd,
+  resolveModelPricing,
+  type BudgetBreachReason,
+  type CostLedgerEntry,
+  type LlmRole,
+  type ModelPricingRates,
+  type QuestionCostTrackerOptions,
+  type TokenUsage,
+} from './llm/cost-tracker.js';
+
+export {
+  PermanentLlmError,
+  TransientLlmError,
+  type BlindSolveInput,
+  type EmbeddingProvider,
+  type EmbeddingResponse,
+  type GenerateModelInput,
+  type GenerateRagQuestionInput,
+  type GeneratorLlmProvider,
+  type InorganicFactCheckInput,
+  type JudgeLlmProvider,
+  type LlmCallContext,
+  type LlmResponse,
+  type LlmResponseMetadata,
+  type PipelineProviders,
+  type QualitySyllabusJudgeInput,
+  type RepairDraftInput,
+  type RepairedDraftPayload,
+  type SolutionConsistencyInput,
+  type SolverLlmProvider,
+  type VerificationModelSpec,
+  type VlmLlmProvider,
+  type VlmVerifyInput,
+  type WrapProseInput,
+} from './llm/provider.js';
+
+export {
+  createGeminiProviders,
+  type CreateGeminiProvidersOptions,
+  type GeminiModelsConfig,
+  type GoogleGenAIClientLike,
+  type GoogleGenAIModelsLike,
+} from './llm/gemini-provider.js';
+
+export {
+  createDeterministicEmbedding,
+  createMockProviders,
+  type MockProvidersOverrides,
+} from './llm/mock-providers.js';

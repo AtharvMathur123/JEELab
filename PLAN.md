@@ -373,7 +373,7 @@ JEELabv2/
 
 ### Tasks & Verification Commands
 
-- [ ] **Task 3.1: Create `packages/shared/` Zod contracts, JEE syllabus constants, and `src/tests/` prohibition guard**
+- [x] **Task 3.1: Create `packages/shared/` Zod contracts, JEE syllabus constants, and `src/tests/` prohibition guard**
   - Define shared schemas for questions (`single_choice`, `multi_correct`, `numerical`, `match_list`, `paragraph`), ideation inputs, solver assumption payloads, API DTOs, and batch telemetry.
   - Define `CURRENT_SYLLABUS_YEAR` and explicit `BANNED_OUT_OF_SYLLABUS_TOPICS` (e.g., elliptic integrals, PDEs, deleted chapters) in `syllabus.ts`.
   - Include a test in `packages/shared/tests/schemas.test.ts` asserting no `src/tests/` directory exists anywhere in the repo (Rule 10).
@@ -382,7 +382,7 @@ JEELabv2/
     npx vitest run packages/shared/tests/schemas.test.ts
     ```
 
-- [ ] **Task 3.2: Configure Redis + BullMQ queues, exponential backoff, and idempotent worker pools**
+- [x] **Task 3.2: Configure Redis + BullMQ queues, exponential backoff, and idempotent worker pools**
   - Create `docker-compose.yml` (Redis 7 service) and `packages/pipeline/src/config/queues.ts` + `workers/bullmq-workers.ts`.
   - Define separate worker queues (`ideation`, `generation`, `verification`, `diagram`, `validation`, `repair`, `publish`) with exponential backoff for Gemini API 429/5xx errors, deterministic idempotent `jobId` generation, and zero synchronous generation/verification `for` loops (Rule 6).
   - **Verify:**
@@ -390,7 +390,7 @@ JEELabv2/
     docker compose up -d redis && npx vitest run packages/pipeline/tests/queues-and-idempotency.test.ts
     ```
 
-- [ ] **Task 3.3: Implement `@google/genai` single-key provider adapter, offline mocks, and per-question cost tracker**
+- [x] **Task 3.3: Implement `@google/genai` single-key provider adapter, offline mocks, and per-question cost tracker**
   - Create `llm/provider.ts`, `llm/gemini-provider.ts` (exclusively using `@google/genai` + `GEMINI_API_KEY`, supporting independent Solver A / Solver B Gemini model configs, Gemini VLM, Gemini Judge, and `gemini-embedding-001` with `outputDimensionality: 1536`), `llm/mock-providers.ts` (deterministic fixtures), and `llm/cost-tracker.ts` (Rule 5 hard per-question token/USD cap).
   - **Verify:**
     ```bash
