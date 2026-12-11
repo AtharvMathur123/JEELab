@@ -95,7 +95,7 @@ JEELabv2/
     supabase start && supabase db reset && npx vitest run supabase/tests/schema.test.ts -t "extensions and enums"
     ```
 
-- [ ] **Task 1.2: Create Ideation & Grounding Bank tables**
+- [x] **Task 1.2: Create Ideation & Grounding Bank tables**
   - Create `supabase/migrations/0002_ideation_and_grounding_tables.sql`:
     - `atomic_concepts` (`id uuid PK`, `sub_branch`, `chapter`, `concept_name`, `concept_category` CHECK IN `('law','theorem','identity','apparatus','system','math_object','scaffold','reagent')`, `syllabus_year int`, `is_active boolean DEFAULT true`, `created_at`).
     - `pyq_blueprints` (`id uuid PK`, `subject`, `sub_branch`, `chapter`, `abstract_pattern text NOT NULL`, `usage_count int NOT NULL DEFAULT 0`, `created_at`).
@@ -106,7 +106,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/schema.test.ts -t "ideation and grounding tables"
     ```
 
-- [ ] **Task 1.3: Create `questions`, `generation_batches`, `validation_gate_logs`, and `validation_disagreements`**
+- [x] **Task 1.3: Create `questions`, `generation_batches`, `validation_gate_logs`, and `validation_disagreements`**
   - Create `supabase/migrations/0003_questions_and_validation_tables.sql`:
     - `generation_batches` (`id uuid PK`, `status batch_status`, `enqueued int`, `generated int`, `repaired int`, `published int`, `failed int`, `total_cost_usd numeric(10,6)`, `max_cost_usd numeric(10,6)`, `max_failure_rate numeric(4,3)`, `circuit_breaker_tripped boolean DEFAULT false`, `tripped_reason text`, `created_at`, `completed_at`).
     - `questions` with every Section 4A field: `id`, `batch_id` (FK -> `generation_batches`), `statement`, `options` (`jsonb`), `correct_answer` (`jsonb`), `numerical_tolerance` (`jsonb`), `question_type`, `solution`, `solution_steps` (`jsonb`), `diagram_source`, `diagram_url`, `vlm_verified` (`boolean DEFAULT false`), `verification_route`, `atomic_concepts` (`text[]`), `apparatus_or_object`, `blueprint_id` (FK -> `pyq_blueprints`), `verification_script`, `verification_output` (`jsonb`), `distractors_verified` (`boolean DEFAULT false`), `subject`, `sub_branch`, `chapter`, `topic`, `difficulty`, `estimated_solve_time`, `status` (`question_status DEFAULT 'draft'`), `solver_a_model`, `solver_b_model`, `solver_agreement_type`, `repair_attempts` (`int CHECK (repair_attempts BETWEEN 0 AND 3)`), `total_tokens_used`, `estimated_cost_usd`, `quality_score` (`numeric(3,1) CHECK (quality_score BETWEEN 1 AND 10)`), `syllabus_verified` (`boolean DEFAULT false`), `duplicate_similarity_score` (`numeric(5,4)`), `pyq_similarity_score` (`numeric(5,4)`), `embedding vector(1536)`, `created_at`, `updated_at`.
@@ -118,7 +118,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/schema.test.ts -t "questions and validation tables"
     ```
 
-- [ ] **Task 1.4: Create student interaction, user profile, and flagging tables**
+- [x] **Task 1.4: Create student interaction, user profile, and flagging tables**
   - Create `supabase/migrations/0004_student_interactions_and_batches.sql`:
     - `app_users` (`id uuid PK`, `email text UNIQUE NOT NULL`, `password_hash text`, `oauth_provider text`, `oauth_subject text`, `display_name text`, `created_at`).
     - `student_answers` (`id uuid PK`, `user_id uuid FK -> app_users`, `question_id uuid FK -> questions`, `selected_answer jsonb NOT NULL`, `is_correct boolean NOT NULL`, `marks_awarded numeric(6,2) NOT NULL`, `time_spent_seconds int NOT NULL CHECK (time_spent_seconds >= 0)`, `mode answer_mode NOT NULL`, `created_at`).
