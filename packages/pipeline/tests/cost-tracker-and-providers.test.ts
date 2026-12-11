@@ -39,6 +39,11 @@ import {
   supportsCustomTemperature,
   type GoogleGenAIClientLike,
 } from '../src/index.js';
+import { parseBackfillInorganicOptions } from '../src/cli/backfill-inorganic-embeddings.js';
+import {
+  parseCanaryCliOptions,
+  resolveCanarySubBranches,
+} from '../src/cli/run-canary.js';
 import {
   createMockBlindSolveInput,
   createMockIdeationComposition,
@@ -667,5 +672,243 @@ describe('Deterministic offline mock providers (Phase 3 test foundation)', () =>
 
     expect(tracker.getSnapshot().totalTokensUsed).toBeGreaterThan(0);
     expect(tracker.getEntries()).toHaveLength(6);
+  });
+});
+
+describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
+  it('includes explicit JSON output schema contracts in systemInstruction for all 9 structured Gemini roles', async () => {
+    const instructions: string[] = [];
+    const physicsComp = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'numerical',
+    });
+    const inorganicComp = createMockIdeationComposition({
+      sub_branch: 'inorganic_chem',
+      question_type: 'multi_correct',
+    });
+    const physicsDraft = createMockQuestionDraft({
+      batch_id: physicsComp.batchId,
+      sub_branch: 'physics',
+      subject: 'Physics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      verification_route: 'sympy',
+      diagram_source: null,
+    });
+    const ragDraft = createMockQuestionDraft({
+      batch_id: inorganicComp.batchId,
+      sub_branch: 'inorganic_chem',
+      subject: 'Chemistry',
+      chapter: inorganicComp.chapter,
+      question_type: 'multi_correct',
+      verification_route: 'rag',
+      options: [
+        { key: 'A', text: 'CN- is a strong field ligand' },
+        { key: 'B', text: 'I- is a weak field ligand', misconception: 'Reversed spectrochemical order' },
+      ],
+      correct_answer: ['A'],
+      numerical_tolerance: null,
+      declared_constants: {},
+      diagram_source: null,
+      verification_script: `rag:${inorganicComp.inorganic_chunks.map((c) => c.id).join(',')}`,
+      verification_output: { grounded_chunks: inorganicComp.inorganic_chunks.map((c) => c.id) },
+    });
+
+    const mockModelSpec = {
+      verification_route: 'sympy' as const,
+      question_type: 'numerical' as const,
+      sub_branch: 'physics' as const,
+      chapter: physicsComp.chapter,
+      verification_script: 'import sympy as sp\nRESULT = {"correct_answer": 4}',
+      declared_constants: { g: 10 },
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      expected_sanity_checks: ['positive'],
+      correct_answer_preview: 4,
+      modeling_notes: 'Model notes.',
+    };
+
+    const responses: Record<string, unknown> = {
+      stage2_code_model: mockModelSpec,
+      stage2_prose_wrap: physicsDraft,
+      stage2_rag_synthesis: ragDraft,
+      stage4_repair_attempt_1: {
+        draft: physicsDraft,
+        updatedVerificationSpec: mockModelSpec,
+        repairSummary: 'Fixed sign.',
+      },
+      stage4_solver_a: createMockSolverPayload({ solver_id: 'solver_a', model: 'gemini-3.1-pro-preview' }),
+      stage3_vlm_consistency: {
+        passed: true,
+        labels_match: true,
+        angles_and_geometry_match: true,
+        stereocenters_match: true,
+        has_visual_overlap: false,
+        critique: 'Matches.',
+        issues: [],
+      },
+      stage4_syllabus_quality_gate: {
+        quality_score: 9,
+        syllabus_verified: true,
+        detected_banned_topics: [],
+        multi_concept_depth_score: 9,
+        distractor_quality_score: 9,
+        passed: true,
+        rationale: 'Valid.',
+      },
+      stage4_solution_consistency: {
+        passed: true,
+        derivation_matches_answer: true,
+        skipped_steps_detected: false,
+        contradicts_verifier: false,
+        rationale: 'Consistent.',
+      },
+      stage2_rag_fact_check: {
+        passed: true,
+        grounded_chunk_ids: [inorganicComp.inorganic_chunks[0]!.id],
+        hallucinated_claims: [],
+        rationale: 'Grounded.',
+      },
+    };
+
+    const callOrder = [
+      'stage2_code_model',
+      'stage2_prose_wrap',
+      'stage2_rag_synthesis',
+      'stage4_repair_attempt_1',
+      'stage4_solver_a',
+      'stage3_vlm_consistency',
+      'stage4_syllabus_quality_gate',
+      'stage4_solution_consistency',
+      'stage2_rag_fact_check',
+    ];
+
+    let idx = 0;
+    const generateContentSpy = vi.fn(
+      async (params: { model: string; contents: unknown; config?: Record<string, unknown> }) => {
+        instructions.push(String(params.config?.systemInstruction ?? ''));
+        const key = callOrder[idx++]!;
+        return {
+          text: JSON.stringify(responses[key]),
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+        };
+      },
+    );
+
+    const providers = createGeminiProviders({
+      client: { models: { generateContent: generateContentSpy, embedContent: vi.fn() } },
+      models: {
+        generator: 'gemini-3.1-pro-preview',
+        solverA: 'gemini-3.1-pro-preview',
+        solverB: 'gemini-3.8-flash',
+        vlm: 'gemini-3.8-flash',
+        judge: 'gemini-3.1-pro-preview',
+      },
+    });
+
+    await providers.generator.generateVerificationModel({ composition: physicsComp });
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: physicsComp,
+      modelSpec: mockModelSpec,
+      sandboxOutput: { status: 'passed' },
+      diagramSvg: null,
+    });
+    await providers.generator.generateRagQuestion({ composition: inorganicComp });
+    await providers.generator.repairDraft({
+      composition: physicsComp,
+      previousDraft: physicsDraft,
+      failureStage: 'stage4_dual_solver',
+      feedback: 'Mismatch',
+      attempt: 1,
+    });
+    await providers.solverA.solveBlind(createMockBlindSolveInput(physicsComp.questionId, physicsDraft));
+    await providers.vlm.verifyDiagramConsistency({
+      questionId: physicsComp.questionId,
+      statement: physicsDraft.statement,
+      sub_branch: 'physics',
+      diagramSvg: '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="10"/></svg>',
+    });
+    await providers.judge.evaluateQualityAndSyllabus({
+      questionId: physicsComp.questionId,
+      draft: physicsDraft,
+    });
+    await providers.judge.checkSolutionConsistency({
+      questionId: physicsComp.questionId,
+      draft: physicsDraft,
+    });
+    await providers.judge.verifyInorganicFacts({
+      questionId: inorganicComp.questionId,
+      composition: inorganicComp,
+      draft: ragDraft,
+    });
+
+    expect(instructions).toHaveLength(9);
+    expect(instructions[0]).toContain('"verification_route"');
+    expect(instructions[0]).toContain('"verification_script"');
+    expect(instructions[0]).toContain('"declared_constants"');
+    expect(instructions[0]).toContain('"numerical_tolerance"');
+    expect(instructions[0]).toContain('"diagram_primitives"');
+    expect(instructions[1]).toContain('"solution_steps"');
+    expect(instructions[1]).toContain('"distractors_verified"');
+    expect(instructions[2]).toContain('"verification_route"');
+    expect(instructions[2]).toContain('"atomic_concepts"');
+    expect(instructions[3]).toContain('"updatedVerificationSpec"');
+    expect(instructions[3]).toContain('"repairSummary"');
+    expect(instructions[4]).toContain('"solver_id": "solver_a"');
+    expect(instructions[4]).toContain('"reasoning_before_code"');
+    expect(instructions[4]).toContain('"ambiguity_notes"');
+    expect(instructions[5]).toContain('"labels_match"');
+    expect(instructions[5]).toContain('"has_visual_overlap"');
+    expect(instructions[6]).toContain('"syllabus_verified"');
+    expect(instructions[6]).toContain('"detected_banned_topics"');
+    expect(instructions[7]).toContain('"derivation_matches_answer"');
+    expect(instructions[7]).toContain('"contradicts_verifier"');
+    expect(instructions[8]).toContain('"grounded_chunk_ids"');
+    expect(instructions[8]).toContain('"hallucinated_claims"');
+  });
+
+  it('parses canary and inorganic backfill CLI options cleanly', () => {
+    expect(parseCanaryCliOptions([])).toEqual({
+      count: 1,
+      subBranches: ['physics'],
+      maxCostUsd: 1.0,
+      maxFailureRate: 0.5,
+      perQuestionMaxCostUsd: undefined,
+      questionType: undefined,
+      chapter: undefined,
+      timeoutMs: 300_000,
+      minQualityScore: undefined,
+      help: false,
+    });
+
+    expect(
+      parseCanaryCliOptions([
+        '--count=3',
+        '--subject=chemistry',
+        '--max-cost=2.50',
+        '--question-type=multi_correct',
+      ]),
+    ).toMatchObject({
+      count: 3,
+      subBranches: ['physical_chem', 'organic_chem', 'inorganic_chem'],
+      maxCostUsd: 2.5,
+      questionType: 'multi_correct',
+      help: false,
+    });
+
+    expect(resolveCanarySubBranches('all')).toHaveLength(5);
+    expect(() => parseCanaryCliOptions(['--subject=astronomy'])).toThrow(/Unsupported --subject/);
+
+    expect(parseBackfillInorganicOptions([])).toEqual({
+      dryRun: false,
+      limit: undefined,
+      help: false,
+    });
+    expect(parseBackfillInorganicOptions(['--dry-run', '--limit=10'])).toEqual({
+      dryRun: true,
+      limit: 10,
+      help: false,
+    });
   });
 });

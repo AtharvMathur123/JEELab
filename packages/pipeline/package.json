@@ -10,6 +10,8 @@
     }
   },
   "scripts": {
+    "canary": "vite-node --script src/cli/run-canary.ts",
+    "backfill:inorganic": "vite-node --script src/cli/backfill-inorganic-embeddings.ts",
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "tsc --noEmit"
   },

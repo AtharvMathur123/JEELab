@@ -259,6 +259,145 @@ function rasterizeSvgToPngBase64(diagramSvg: string): string {
   }
 }
 
+const VERIFICATION_MODEL_SPEC_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact schema (no markdown fences, no extra keys):',
+  '{',
+  '  "verification_route": "sympy" | "rdkit",',
+  '  "question_type": "single_choice" | "multi_correct" | "numerical" | "match_list" | "paragraph",',
+  '  "sub_branch": "physics" | "math" | "physical_chem" | "organic_chem" | "inorganic_chem",',
+  '  "chapter": "<non-empty string matching composition.chapter>",',
+  '  "verification_script": "<non-empty Python script>",',
+  '  "declared_constants": { "<constant_name>": <finite_number> },',
+  '  "numerical_tolerance": { "min": <number>, "max": <number> } | null,',
+  '  "expected_sanity_checks": ["<sanity_check_name>"],',
+  '  "correct_answer_preview": <number | string | string[] | object>,',
+  '  "options_preview": [{"key": "A", "text": "<pure SymPy expression string without LaTeX>"}] (optional; omit or match RESULT["options"]),',
+  '  "rdkit_payload": { "smiles": "<SMILES>", "molecules": {"A": "<SMILES>"} | ["<SMILES>"], "reaction_smarts": "<SMARTS>", "steps": [{}], "options_smiles": {"A": "<SMILES>"}, "correct_answer_smiles": "<SMILES>" | ["<SMILES>"], "render_svg": true } (optional; required for rdkit route),',
+  '  "diagram_primitives": { "width": 480, "height": 300, "title": "<title>", "primitives": [{"type": "line|arrow|vector|rect|mass|circle|pulley|ellipse|polygon|polyline|curve|arc|text|axes|resistor|spring|capacitor|inductor|battery|lens|mirror", "...": "..."}] } (optional; for sympy SVG diagrams),',
+  '  "modeling_notes": "<non-empty string>"',
+  '}',
+  'Rules:',
+  '- Match verification_route, question_type, sub_branch, and chapter from the input composition.',
+  '- For sympy: script must import sympy as sp and assign RESULT = {"correct_answer": ..., "correct_answer_expr": ..., "constants_used": {...}, "sanity_checks": [{"name": "...", "expr": ..., "condition": "> 0" | ">= 0" | "< 0" | "<= 0" | "!= 0" | "real" | "finite" | "probability"}]}.',
+  '- For numerical: numerical_tolerance MUST be {"min": <number>, "max": <number>} with min < correct_answer_preview < max and min < max, and RESULT["numerical_tolerance"] must match it.',
+  '- For choice types (single_choice, multi_correct, match_list): numerical_tolerance MUST be null, RESULT["options"] and options_preview must use pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct.',
+  '- Every physical constant used numerically (e.g. g, R, pi, G, c, h, k_B, N_A, e, epsilon_0, mu_0) MUST appear with its exact numeric value in both declared_constants and RESULT["constants_used"].',
+  '- expected_sanity_checks must only list check "name" strings executed in RESULT["sanity_checks"] (or []).',
+].join('\n');
+
+const QUESTION_DRAFT_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact QuestionDraft schema (no markdown fences):',
+  '{',
+  '  "batch_id": "<UUID from composition.batchId or null>",',
+  '  "statement": "<non-empty problem statement with balanced LaTeX ($...$, \\(...\\), {...}) and explicit declared constants>",',
+  '  "options": null (when question_type="numerical")',
+  '    | [{"key": "A", "text": "<string>", "misconception": "<optional string for distractors>"}] (when single_choice or multi_correct; >=2 unique keys)',
+  '    | {"list_i": [{"key": "P", "text": "<string>"}], "list_ii": [{"key": "1", "text": "<string>"}], "choices": [{"key": "A", "text": "<string>"}]} (when match_list)',
+  '    | {"stem": "<string>", "sub_questions": [{"id": "q1", "prompt": "<string>", "question_type": "single_choice|multi_correct|numerical", "options": [...], "numerical_tolerance": {"min": 0, "max": 1}}]} (when paragraph),',
+  '  "correct_answer": <finite number (numerical) | option key string e.g. "A" (single_choice) | unique option key array e.g. ["A","C"] (multi_correct) | choice key or mapping object (match_list) | sub_question id map (paragraph)>,',
+  '  "numerical_tolerance": {"min": <number>, "max": <number>} | null (REQUIRED when question_type="numerical", min < correct_answer < max; null otherwise),',
+  '  "question_type": "single_choice" | "multi_correct" | "numerical" | "match_list" | "paragraph",',
+  '  "solution": "<non-empty complete step-by-step derivation>",',
+  '  "solution_steps": [{"step_number": 1, "title": "<non-empty>", "explanation": "<non-empty>", "latex": "<optional non-empty>"}],',
+  '  "declared_constants": { "<constant_name>": <finite_number> },',
+  '  "diagram_source": "<exact input.diagramSvg string if non-null, else null>",',
+  '  "diagram_url": null,',
+  '  "verification_route": "sympy" | "rdkit" | "rag",',
+  '  "atomic_concepts": ["<concept_name from composition.selected_concepts>"],',
+  '  "apparatus_or_object": "<composition.apparatus_or_object.concept_name or null>",',
+  '  "blueprint_id": "<UUID from composition.blueprint.id or null>",',
+  '  "verification_script": "<non-empty verification_script>",',
+  '  "verification_output": { "<JSON object>" },',
+  '  "distractors_verified": true,',
+  '  "subject": "Physics" | "Chemistry" | "Mathematics",',
+  '  "sub_branch": "physics" | "math" | "physical_chem" | "organic_chem" | "inorganic_chem",',
+  '  "chapter": "<non-empty string matching composition.chapter>",',
+  '  "topic": "<optional non-empty string or null>",',
+  '  "difficulty": "easy" | "medium" | "hard" | "olympiad",',
+  '  "estimated_solve_time": <positive integer seconds or null>',
+  '}',
+  'Rules:',
+  '- solution_steps must have strictly increasing integer step_number values starting at 1.',
+  '- Keep subject, sub_branch, chapter, verification_route, question_type, atomic_concepts, apparatus_or_object, blueprint_id, and declared_constants exact.',
+].join('\n');
+
+const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact RepairedDraftPayload schema (no markdown fences):',
+  '{',
+  '  "draft": <complete QuestionDraft object with ALL required fields>,',
+  '  "updatedVerificationSpec": <optional complete VerificationModelSpec object; include ONLY if SymPy/RDKit script, options_preview, constants, tolerance, or diagram_primitives changed>,',
+  '  "repairSummary": "<non-empty string explaining the exact fix>"',
+  '}',
+  '',
+  QUESTION_DRAFT_CONTRACT,
+].join('\n');
+
+const VLM_CONSISTENCY_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact VlmConsistencyVerdict schema (no markdown fences):',
+  '{',
+  '  "passed": <boolean (true ONLY if labels_match && angles_and_geometry_match && stereocenters_match && !has_visual_overlap)>,',
+  '  "labels_match": <boolean>,',
+  '  "angles_and_geometry_match": <boolean>,',
+  '  "stereocenters_match": <boolean (true when no stereocenters apply or all depicted stereocenters match)>,',
+  '  "has_visual_overlap": <boolean (false when all labels and geometry are clearly legible without overlap)>,',
+  '  "critique": "<non-empty diagnostic summary>",',
+  '  "issues": ["<non-empty description of each mismatch or overlap>"]',
+  '}',
+].join('\n');
+
+const SYLLABUS_QUALITY_GATE_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact SyllabusQualityGateResult schema (no markdown fences):',
+  '{',
+  '  "quality_score": <number between 1 and 10>,',
+  '  "syllabus_verified": <boolean (false if any deleted or undergraduate-only topic is required)>,',
+  '  "detected_banned_topics": ["<banned topic name>"] ([] if none),',
+  '  "multi_concept_depth_score": <number between 1 and 10>,',
+  '  "distractor_quality_score": <number between 1 and 10>,',
+  '  "passed": <boolean (MUST be false if syllabus_verified=false or detected_banned_topics is non-empty)>,',
+  '  "rationale": "<non-empty explanation>"',
+  '}',
+].join('\n');
+
+const SOLUTION_CONSISTENCY_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact SolutionConsistencyGateResult schema (no markdown fences):',
+  '{',
+  '  "passed": <boolean (true ONLY if derivation_matches_answer && !skipped_steps_detected && !contradicts_verifier)>,',
+  '  "derivation_matches_answer": <boolean>,',
+  '  "skipped_steps_detected": <boolean>,',
+  '  "contradicts_verifier": <boolean>,',
+  '  "rationale": "<non-empty explanation>"',
+  '}',
+].join('\n');
+
+const FACT_CHECK_JUDGE_CONTRACT = [
+  'Return ONLY a raw JSON object matching this exact FactCheckJudgeResult schema (no markdown fences):',
+  '{',
+  '  "passed": <boolean (MUST be false if hallucinated_claims is non-empty)>,',
+  '  "grounded_chunk_ids": ["<non-empty array of UUID strings copied verbatim from input.chunks[*].id>"],',
+  '  "hallucinated_claims": ["<non-empty claim string>"] ([] if none),',
+  '  "rationale": "<non-empty explanation>"',
+  '}',
+].join('\n');
+
+function buildSolverContract(solverId: 'solver_a' | 'solver_b', model: string): string {
+  return [
+    'Return ONLY a raw JSON object matching this exact SolverAssumptionPayload schema (no markdown fences):',
+    '{',
+    `  "solver_id": "${solverId}",`,
+    `  "model": "${model}",`,
+    '  "assumptions": ["<at least 1 non-empty explicit assumption>"],',
+    '  "boundary_conditions": ["<non-empty boundary condition (REQUIRED non-empty for physics & physical_chem)>"],',
+    '  "conservation_laws": ["<non-empty conservation law or guiding theorem (REQUIRED non-empty for physics & physical_chem)>"],',
+    '  "reasoning_before_code": "<non-empty prose derivation before code; MUST NOT start with import/from/def/class/RESULT or be N/A>",',
+    '  "python_script": "<optional self-contained Python/SymPy script assigning RESULT = {\\"correct_answer\\": ..., \\"constants_used\\": {...}}, or null>",',
+    '  "sandbox_output": null,',
+    '  "final_answer": <finite number (numerical) | option key string e.g. "A" (single_choice) | unique key array e.g. ["A","B"] (multi_correct) | mapping/key (match_list) | map (paragraph)>,',
+    '  "is_underspecified": <boolean>,',
+    '  "ambiguity_notes": null (MUST be null when is_underspecified=false; non-empty explanation ONLY when is_underspecified=true)',
+    '}',
+  ].join('\n');
+}
+
 async function callStructuredGemini<T>(params: {
   client: GoogleGenAIClientLike;
   model: string;
@@ -377,8 +516,11 @@ export function createGeminiProviders(
         model: models.generator,
         role: 'generator',
         stage: 'stage2_code_model',
-        systemInstruction:
+        systemInstruction: [
           'You are an IIT-JEE Advanced problem architect. Build a rigorous, self-contained SymPy or RDKit verification script BEFORE writing problem prose. Never reference or imitate any raw PYQ wording. Declare all physical constants and finite numerical tolerances explicitly.',
+          '',
+          VERIFICATION_MODEL_SPEC_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify(input.composition),
         schema: VerificationModelSpecSchema,
         temperature: 0.3,
@@ -392,8 +534,11 @@ export function createGeminiProviders(
         model: models.generator,
         role: 'generator',
         stage: 'stage2_prose_wrap',
-        systemInstruction:
-          'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly.',
+        systemInstruction: [
+          'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly. Preserve numerical_tolerance, declared_constants, verification_script, and copy input.diagramSvg verbatim into diagram_source (or null). Set distractors_verified=true.',
+          '',
+          QUESTION_DRAFT_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify(input),
         schema: QuestionDraftSchema,
         temperature: 0.2,
@@ -407,8 +552,11 @@ export function createGeminiProviders(
         model: models.generator,
         role: 'generator',
         stage: 'stage2_rag_synthesis',
-        systemInstruction:
-          'Synthesize a JEE Advanced Inorganic Chemistry question strictly grounded in the provided NCERT and J.D. Lee chunks. Do not introduce ungrounded exceptions.',
+        systemInstruction: [
+          'Synthesize a JEE Advanced Inorganic Chemistry question strictly grounded in the provided NCERT and J.D. Lee chunks. Do not introduce ungrounded exceptions. Set verification_route="rag", subject="Chemistry", sub_branch="inorganic_chem", diagram_source=null, declared_constants={}, distractors_verified=true, verification_script="rag:<chunk_ids>", and verification_output={"grounded_chunks": [<chunk_ids>]}.',
+          '',
+          QUESTION_DRAFT_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify(input.composition),
         schema: QuestionDraftSchema,
         temperature: 0.2,
@@ -422,8 +570,11 @@ export function createGeminiProviders(
         model: models.generator,
         role: 'repair',
         stage: `stage4_repair_attempt_${input.attempt}`,
-        systemInstruction:
+        systemInstruction: [
           'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance.',
+          '',
+          REPAIR_DRAFT_PAYLOAD_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify(input),
         schema: RepairedDraftPayloadSchema,
         temperature: 0.15,
@@ -446,7 +597,11 @@ export function createGeminiProviders(
           model,
           role: solverId,
           stage: `stage4_${solverId}`,
-          systemInstruction: `You are independent JEE Advanced ${solverId.toUpperCase()} (${promptFocus}). Solve blind without seeing any official solution. Anti-"Wrong Physics" Rule: you MUST explicitly populate "assumptions" (non-empty), "boundary_conditions", "conservation_laws", and "reasoning_before_code" BEFORE writing Python verification code or stating "final_answer". Flag "is_underspecified": true if any physical condition or constant is missing.`,
+          systemInstruction: [
+            `You are independent JEE Advanced ${solverId.toUpperCase()} (${promptFocus}). Solve blind without seeing any official solution. Anti-"Wrong Physics" Rule: you MUST explicitly populate "assumptions" (non-empty), "boundary_conditions", "conservation_laws", and "reasoning_before_code" BEFORE writing Python verification code or stating "final_answer". Flag "is_underspecified": true if any physical condition or constant is missing; otherwise set "is_underspecified": false and "ambiguity_notes": null.`,
+            '',
+            buildSolverContract(solverId, model),
+          ].join('\n'),
           contents: JSON.stringify(input),
           schema: SolverAssumptionPayloadSchema,
           temperature: 0.1,
@@ -477,8 +632,11 @@ export function createGeminiProviders(
         model: models.vlm,
         role: 'vlm',
         stage: 'stage3_vlm_consistency',
-        systemInstruction:
+        systemInstruction: [
           'Inspect the rendered diagram alongside the JEE Advanced problem text. Verify that all labels, angles, circuit elements, and stereocenters match the text without visual overlap or hallucinated details.',
+          '',
+          VLM_CONSISTENCY_CONTRACT,
+        ].join('\n'),
         contents: [
           {
             text: JSON.stringify({
@@ -513,8 +671,11 @@ export function createGeminiProviders(
         model: models.judge,
         role: 'judge',
         stage: 'stage4_syllabus_quality_gate',
-        systemInstruction:
+        systemInstruction: [
           'Score this JEE Advanced question (1-10) on multi-concept depth and misconception-driven distractor quality. Explicitly verify it remains strictly within the current JEE Advanced syllabus and reject any solution needing elliptic integrals, PDEs, transistors, or undergraduate-only theorems.',
+          '',
+          SYLLABUS_QUALITY_GATE_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify(input.draft),
         schema: SyllabusQualityGateResultSchema,
         temperature: 0.1,
@@ -528,8 +689,11 @@ export function createGeminiProviders(
         model: models.judge,
         role: 'judge',
         stage: 'stage4_solution_consistency',
-        systemInstruction:
+        systemInstruction: [
           'Verify that the written derivation logically reaches correct_answer without skipping steps or contradicting verification_output.',
+          '',
+          SOLUTION_CONSISTENCY_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify({
           statement: input.draft.statement,
           correct_answer: input.draft.correct_answer,
@@ -549,8 +713,11 @@ export function createGeminiProviders(
         model: models.judge,
         role: 'fact_checker',
         stage: 'stage2_rag_fact_check',
-        systemInstruction:
+        systemInstruction: [
           'Fact-check every inorganic chemistry claim in the draft strictly against the provided NCERT and J.D. Lee chunks. Reject any hallucinated exception or ungrounded trend.',
+          '',
+          FACT_CHECK_JUDGE_CONTRACT,
+        ].join('\n'),
         contents: JSON.stringify({
           chunks: input.composition.inorganic_chunks,
           draft: input.draft,
