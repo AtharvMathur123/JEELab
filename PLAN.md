@@ -154,7 +154,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/state-machine.test.ts supabase/tests/auto-quarantine.test.ts
     ```
 
-- [ ] **Task 1.7: Create `user_stats` materialized view and concurrent refresh helper**
+- [x] **Task 1.7: Create `user_stats` materialized view and concurrent refresh helper**
   - Create `supabase/migrations/0007_materialized_views.sql`:
     - Materialized view `user_stats` computing per-user `user_id`, `display_name`, `total_solved`, `correct_count`, `xp` (derived from `marks_awarded`), `accuracy_pct`, and `global_rank` (`DENSE_RANK() OVER (ORDER BY xp DESC, accuracy_pct DESC)`).
     - Unique index `idx_user_stats_user_id` on `user_stats (user_id)` so `REFRESH MATERIALIZED VIEW CONCURRENTLY user_stats` succeeds without blocking reads, plus `refresh_user_stats()` SQL function.
@@ -164,7 +164,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/user-stats-view.test.ts
     ```
 
-- [ ] **Task 1.8: Configure strict RLS policies, DB roles, and seed data**
+- [x] **Task 1.8: Configure strict RLS policies, DB roles, and seed data**
   - Create `supabase/migrations/0008_rls_policies_and_roles.sql`: enable RLS on all application tables, revoke `SELECT/INSERT/UPDATE/DELETE` from `anon` and `authenticated` roles (Rule 7: zero direct frontend DB queries), and grant controlled access to `service_role` / BFF / worker roles.
   - Create seed files (`supabase/seed/01_atomic_concepts.sql`, `02_pyq_blueprints.sql`, `03_inorganic_knowledge_base.sql`) locked to current official JEE Advanced syllabus.
   - Write `supabase/tests/rls-isolation.test.ts` verifying `anon` queries fail with permission denied while `service_role`/BFF queries succeed.

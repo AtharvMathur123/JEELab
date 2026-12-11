@@ -23,11 +23,14 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- Enforce allowed state-machine transitions when status changes
-  IF NEW.status IS NOT NULL AND OLD.status IS DISTINCT FROM NEW.status THEN
+  -- Enforce allowed state-machine transitions when status changes (and explicitly permit repairing -> repairing)
+  IF NEW.status IS NOT NULL AND (
+    OLD.status IS DISTINCT FROM NEW.status
+    OR (OLD.status = 'repairing' AND NEW.status = 'repairing')
+  ) THEN
     IF NOT (
       (OLD.status = 'draft' AND NEW.status IN ('repairing', 'auto_validated', 'retired')) OR
-      (OLD.status = 'repairing' AND NEW.status IN ('auto_validated', 'retired')) OR
+      (OLD.status = 'repairing' AND NEW.status IN ('repairing', 'auto_validated', 'retired')) OR
       (OLD.status = 'auto_validated' AND NEW.status IN ('published', 'retired')) OR
       (OLD.status = 'published' AND NEW.status IN ('quarantined', 'retired')) OR
       (OLD.status = 'quarantined' AND NEW.status IN ('fixed', 'published', 'retired')) OR
