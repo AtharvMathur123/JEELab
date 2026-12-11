@@ -520,14 +520,14 @@ JEELabv2/
 
 ### Tasks & Verification Commands
 
-- [ ] **Task 4.1: Bootstrap Fastify BFF server, DB pool, rate limiting, and `/health`**
+- [x] **Task 4.1: Bootstrap Fastify BFF server, DB pool, rate limiting, and `/health`**
   - Create `apps/api/package.json` (`fastify`, `@fastify/cookie`, `@fastify/cors`, `@fastify/rate-limit`, `pg`, `zod`), `src/app.ts`, `src/config/env.ts`, `src/db/pool.ts`, `src/plugins/error-handler.ts`, `src/plugins/rate-limit.ts`, and `src/routes/health.ts`.
   - **Verify:**
     ```bash
     npx vitest run apps/api/tests/health-and-bootstrap.test.ts
     ```
 
-- [ ] **Task 4.2: Implement BFF Auth endpoints & HTTP-only cookie sessions**
+- [x] **Task 4.2: Implement BFF Auth endpoints & HTTP-only cookie sessions**
   - Create `src/services/auth.service.ts`, `src/plugins/auth.ts`, and `src/routes/auth.ts`:
     - `POST /api/v1/auth/signup` (scrypt/argon2 password hashing into `app_users`)
     - `POST /api/v1/auth/login`
@@ -540,7 +540,7 @@ JEELabv2/
     npx vitest run apps/api/tests/auth.test.ts
     ```
 
-- [ ] **Task 4.3: Implement published question listing, filtering, search, and solution-toggle endpoints**
+- [x] **Task 4.3: Implement published question listing, filtering, search, and solution-toggle endpoints**
   - Create `src/services/question.service.ts` and `src/routes/questions.ts`:
     - `GET /api/v1/questions`: paginated (`limit`, `cursor`/`page`), searchable (`q`), filterable (`subject`, `sub_branch`, `chapter`, `difficulty`, `question_type`), strictly querying `WHERE status = 'published'` (quarantined/draft/retired questions never leak).
     - `GET /api/v1/questions/:id`: returns `published` question payload without `correct_answer` or `solution` until submitted or explicitly requested via `GET /api/v1/questions/:id/solution`.
