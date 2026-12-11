@@ -1,16 +1,11 @@
 import { QuestionListQuerySchema } from '@jeelab/shared';
 import type { FastifyInstance } from 'fastify';
-import { z } from 'zod';
-import { parseWithSchema } from '../plugins/error-handler.js';
+import { UuidIdParamsSchema, parseWithSchema } from '../plugins/error-handler.js';
 import { QuestionService } from '../services/question.service.js';
 
 export interface QuestionRoutesDeps {
   questionService: QuestionService;
 }
-
-const QuestionIdParamsSchema = z.object({
-  id: z.uuid(),
-});
 
 const OPTIONAL_STRING_QUERY_KEYS = [
   'q',
@@ -58,7 +53,7 @@ export async function registerQuestionRoutes(
     '/api/v1/questions/:id',
     { preHandler: [app.resolveOptionalAuth] },
     async (request, reply) => {
-      const params = parseWithSchema(QuestionIdParamsSchema, request.params);
+      const params = parseWithSchema(UuidIdParamsSchema, request.params);
       const detail = await questionService.getPublishedQuestionById(params.id);
       return reply.status(200).send(detail);
     },
@@ -68,7 +63,7 @@ export async function registerQuestionRoutes(
     '/api/v1/questions/:id/solution',
     { preHandler: [app.authenticate] },
     async (request, reply) => {
-      const params = parseWithSchema(QuestionIdParamsSchema, request.params);
+      const params = parseWithSchema(UuidIdParamsSchema, request.params);
       const solution = await questionService.getPublishedQuestionSolution(params.id);
       return reply.status(200).send(solution);
     },

@@ -1,6 +1,10 @@
 import { ApiErrorResponseSchema, type ApiErrorResponse } from '@jeelab/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { ZodError, z } from 'zod';
+import { z, type ZodError } from 'zod';
+
+export const UuidIdParamsSchema = z.object({
+  id: z.uuid(),
+});
 
 export class AppError extends Error {
   readonly statusCode: number;

@@ -113,6 +113,55 @@ export function uniqueTestEmail(prefix = 'student'): string {
   return `${prefix}-${randomUUID().slice(0, 8)}@example.com`;
 }
 
+export interface AuthenticatedTestStudent {
+  id: string;
+  email: string;
+  display_name: string | null;
+  cookieHeader: string;
+}
+
+export async function createAuthenticatedStudent(
+  ctx: BffTestContext,
+  options: { emailPrefix?: string; displayName?: string; password?: string } = {},
+): Promise<AuthenticatedTestStudent> {
+  const email = uniqueTestEmail(options.emailPrefix ?? 'student');
+  const password = options.password ?? 'StrongPassword123!';
+  const payload: Record<string, string> = {
+    email,
+    password,
+  };
+  if (options.displayName !== undefined) {
+    payload.display_name = options.displayName;
+  }
+
+  const signupRes = await ctx.app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/signup',
+    payload,
+  });
+
+  if (signupRes.statusCode !== 201) {
+    throw new Error(
+      `Expected 201 from signup helper, got ${signupRes.statusCode}: ${signupRes.body}`,
+    );
+  }
+
+  const body = signupRes.json() as {
+    user: { id: string; email: string; display_name: string | null };
+  };
+  const cookieVal = extractCookieValue(signupRes.headers['set-cookie'], ctx.env.SESSION_COOKIE_NAME);
+  if (!cookieVal) {
+    throw new Error('Signup helper did not receive session cookie');
+  }
+
+  return {
+    id: body.user.id,
+    email: body.user.email,
+    display_name: body.user.display_name,
+    cookieHeader: `${ctx.env.SESSION_COOKIE_NAME}=${encodeURIComponent(cookieVal)}`,
+  };
+}
+
 export interface QuestionFixtureOverrides {
   statement?: string;
   options?: QuestionOptions;

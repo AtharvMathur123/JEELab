@@ -549,7 +549,7 @@ JEELabv2/
     npx vitest run apps/api/tests/questions.test.ts
     ```
 
-- [ ] **Task 4.4: Implement JEE Advanced grading engine & answer submission endpoint**
+- [x] **Task 4.4: Implement JEE Advanced grading engine & answer submission endpoint**
   - Create `src/services/grading.service.ts` and `src/routes/submissions.ts` (`POST /api/v1/questions/:id/submit`):
     - Pure deterministic grading for all 5 JEE Advanced formats:
       - `single_choice`: full marks / negative marking.
@@ -562,7 +562,7 @@ JEELabv2/
     npx vitest run apps/api/tests/grading-and-submissions.test.ts
     ```
 
-- [ ] **Task 4.5: Implement materialized-view stats, leaderboard, flagging & BFF boundary audit**
+- [x] **Task 4.5: Implement materialized-view stats, leaderboard, flagging & BFF boundary audit**
   - Create `src/services/stats.service.ts`, `src/routes/stats.ts` (`GET /api/v1/stats/me`, `GET /api/v1/leaderboard` reading strictly from `user_stats`), `src/services/flag.service.ts`, and `src/routes/flags.ts` (`POST /api/v1/questions/:id/flag`).
   - Write `flags-and-quarantine.test.ts` (verifying 2nd flag triggers Phase 1 auto-quarantine and hides the question from `GET /api/v1/questions`) and `bff-boundary.test.ts` (verifying 401 on unauthenticated endpoints, zero internal/DB error leaks, and zero anon-key exposure).
   - **Verify:**

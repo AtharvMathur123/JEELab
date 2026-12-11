@@ -11,6 +11,11 @@ import {
   type SqlQueryable,
 } from './db/pool.js';
 import {
+  StatsRefreshJob,
+  type StatsRefreshJobOptions,
+  type StatsRefreshJobSnapshot,
+} from './jobs/stats-refresh.job.js';
+import {
   registerAuthPlugin,
   type AuthPluginOptions,
   type RequestAuthMethod,
@@ -23,6 +28,7 @@ import {
   NotFoundError,
   TooManyRequestsError,
   UnauthorizedError,
+  UuidIdParamsSchema,
   buildErrorPayload,
   formatZodIssues,
   parseWithSchema,
@@ -33,11 +39,17 @@ import {
   type RateLimitPluginOptions,
 } from './plugins/rate-limit.js';
 import { registerAuthRoutes, type AuthRoutesDeps } from './routes/auth.js';
+import { registerFlagRoutes, type FlagRoutesDeps } from './routes/flags.js';
 import { registerHealthRoutes, type HealthRouteDeps } from './routes/health.js';
 import {
   registerQuestionRoutes,
   type QuestionRoutesDeps,
 } from './routes/questions.js';
+import { registerStatsRoutes, type StatsRoutesDeps } from './routes/stats.js';
+import {
+  registerSubmissionRoutes,
+  type SubmissionRoutesDeps,
+} from './routes/submissions.js';
 import {
   AuthService,
   extractBearerToken,
@@ -51,37 +63,57 @@ import {
   type VerifiedSessionClaims,
   type VerifiedSupabaseJwt,
 } from './services/auth.service.js';
+import { FlagService } from './services/flag.service.js';
+import {
+  GradingService,
+  gradeQuestionAnswer,
+  normalizeSubmissionForQuestion,
+  type GradeQuestionInput,
+  type GradeQuestionResult,
+  type SubQuestionGradeBreakdown,
+} from './services/grading.service.js';
 import {
   QuestionService,
   stripOptionMisconceptions,
 } from './services/question.service.js';
+import { StatsService } from './services/stats.service.js';
 
 export {
   AppError,
   AuthService,
   BadRequestError,
   ConflictError,
+  FlagService,
   ForbiddenError,
+  GradingService,
   NotFoundError,
   QuestionService,
+  StatsRefreshJob,
+  StatsService,
   TooManyRequestsError,
   UnauthorizedError,
+  UuidIdParamsSchema,
   buildApp,
   buildErrorPayload,
   checkDatabaseHealth,
   createDbPool,
   extractBearerToken,
   formatZodIssues,
+  gradeQuestionAnswer,
   hashPassword,
   loadApiEnv,
   normalizeEmail,
+  normalizeSubmissionForQuestion,
   parseWithSchema,
   registerAuthPlugin,
   registerAuthRoutes,
   registerErrorHandlers,
+  registerFlagRoutes,
   registerHealthRoutes,
   registerQuestionRoutes,
   registerRateLimitPlugin,
+  registerStatsRoutes,
+  registerSubmissionRoutes,
   resolveBffPostgresRole,
   signSessionToken,
   stripOptionMisconceptions,
@@ -97,11 +129,19 @@ export type {
   BuildAppOptions,
   DatabaseHealth,
   DbPoolLike,
+  FlagRoutesDeps,
+  GradeQuestionInput,
+  GradeQuestionResult,
   HealthRouteDeps,
   QuestionRoutesDeps,
   RateLimitPluginOptions,
   RequestAuthMethod,
   SqlQueryable,
+  StatsRefreshJobOptions,
+  StatsRefreshJobSnapshot,
+  StatsRoutesDeps,
+  SubQuestionGradeBreakdown,
+  SubmissionRoutesDeps,
   SupabaseTokenRemoteVerifier,
   VerifiedSessionClaims,
   VerifiedSupabaseJwt,
