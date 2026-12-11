@@ -163,3 +163,61 @@ export {
   type VlmGateInput,
   type VlmGateResult,
 } from './stage3/vlm-consistency-gate.js';
+
+export {
+  AntiWrongPhysicsError,
+  DualSolverGateError,
+  assertDualSolverGatePassed,
+  runDualSolverGate,
+  solverMatchesStage2Answer,
+  validateAntiWrongPhysicsPayload,
+  type AmbiguityCheckContext,
+  type AmbiguityCheckVerdict,
+  type AntiWrongPhysicsViolation,
+  type AntiWrongPhysicsViolationCode,
+  type DualSolverGateInput,
+  type DualSolverGateOutput,
+} from './stage4/dual-solver-gate.js';
+
+export {
+  StructuralValidationError,
+  assertStructuralValidationPassed,
+  checkBalancedLatex,
+  validateQuestionStructure,
+  type LatexBalanceCheckResult,
+  type StructuralValidationInput,
+  type StructuralValidationOutput,
+} from './stage4/structural-validator.js';
+
+export {
+  DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD,
+  SimilarityGateError,
+  assertSimilarityGatePassed,
+  buildQuestionEmbeddingText,
+  cosineSimilarity,
+  createInMemorySimilarityDataSource,
+  createPostgresSimilarityDataSource,
+  runSimilarityGate,
+  type InMemorySimilarityPool,
+  type SimilarQuestionMatch,
+  type SimilarityDataSource,
+  type SimilarityGateInput,
+  type SimilarityGateOutput,
+} from './stage4/similarity-gate.js';
+
+export {
+  DEFAULT_MIN_QUALITY_SCORE,
+  SyllabusQualityGateError,
+  assertSyllabusQualityPassed,
+  runSyllabusQualityGate,
+  type SyllabusQualityGateInput,
+  type SyllabusQualityGateOutput,
+} from './stage4/syllabus-quality-gate.js';
+
+export {
+  SolutionConsistencyGateError,
+  assertSolutionConsistencyPassed,
+  runSolutionConsistencyGate,
+  type SolutionConsistencyGateInput,
+  type SolutionConsistencyGateOutput,
+} from './stage4/solution-consistency-gate.js';

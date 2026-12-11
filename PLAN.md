@@ -425,7 +425,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/diagram-and-vlm.test.ts
     ```
 
-- [ ] **Task 3.7: Implement Stage 4 Assumption-First Dual Solvers + Symbolic Tie-Breaker & Structural Validator**
+- [x] **Task 3.7: Implement Stage 4 Assumption-First Dual Solvers + Symbolic Tie-Breaker & Structural Validator**
   - Create `stage4/dual-solver-gate.ts`:
     - Runs two independent Gemini solver configurations (`GEMINI_SOLVER_A_MODEL`, `GEMINI_SOLVER_B_MODEL`) blind, each wired to Phase 2 Python REPL sandbox.
     - Enforces **Anti-"Wrong Physics" Rule**: rejects any solver output that writes code before listing explicit assumptions, boundary conditions, and conservation laws.
@@ -436,7 +436,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/dual-solver-gate.test.ts packages/pipeline/tests/structural-and-similarity-gates.test.ts -t "dual-solver|structural"
     ```
 
-- [ ] **Task 3.8: Implement Stage 4 Semantic Similarity (`0.78` PYQ Ceiling), Syllabus/Quality Gate & Solution Consistency**
+- [x] **Task 3.8: Implement Stage 4 Semantic Similarity (`0.78` PYQ Ceiling), Syllabus/Quality Gate & Solution Consistency**
   - Create `stage4/similarity-gate.ts` computing `gemini-embedding-001` (`1536` dims) vectors, rejecting published internal duplicates and auto-rejecting any draft with `max_pyq_similarity > 0.78`.
   - Create `stage4/syllabus-quality-gate.ts` (1–10 quality score + hard rejection of out-of-syllabus / undergraduate theorems like elliptic integrals or PDEs) and `stage4/solution-consistency-gate.ts` (confirms step-by-step derivation reaches Stage 2 verified answer).
   - **Verify:**
