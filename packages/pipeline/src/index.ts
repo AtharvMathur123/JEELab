@@ -93,3 +93,73 @@ export {
   createMockProviders,
   type MockProvidersOverrides,
 } from './llm/mock-providers.js';
+
+export {
+  IdeationSamplingError,
+  SUBJECT_COMPOSITION_RULES,
+  createInMemoryIdeationDataSource,
+  createPostgresIdeationDataSource,
+  sampleIdeationComposition,
+  type IdeationDataSource,
+  type InMemoryIdeationPool,
+  type SampleIdeationOptions,
+  type SqlQueryable,
+  type SubjectCompositionRule,
+} from './stage1/atomic-concept-sampler.js';
+
+export {
+  SubjectRoutingError,
+  assertCompositionRouteConsistency,
+  resolveVerificationRoute,
+  routeAndExecuteStage2,
+  type Stage2GateLogWriter,
+  type Stage2RouterInput,
+  type Stage2WorkerResult,
+} from './stage2/subject-router.js';
+
+export {
+  SympyVerificationError,
+  runSympyWorker,
+  type SympyWorkerInput,
+  type SympyWorkerResult,
+} from './stage2/sympy-worker.js';
+
+export {
+  MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+  RdkitVerificationError,
+  runRdkitWorker,
+  type RdkitWorkerInput,
+  type RdkitWorkerResult,
+} from './stage2/rdkit-worker.js';
+
+export {
+  RagFactCheckError,
+  runRagFactWorker,
+  type RagFactWorkerInput,
+  type RagFactWorkerResult,
+} from './stage2/rag-fact-worker.js';
+
+export {
+  DiagramSynthesisError,
+  assertCleanStandaloneSvg,
+  synthesizeDiagram,
+  type DiagramGeneratorKind,
+  type RdkitDiagramSpec,
+  type SympyDiagramPrimitivesSpec,
+  type SynthesizeDiagramInput,
+  type SynthesizeDiagramResult,
+} from './stage3/diagram-synthesizer.js';
+
+export {
+  VlmConsistencyGateError,
+  assertVlmGatePassed,
+  createInMemoryGateLogWriter,
+  createPostgresGateLogWriter,
+  executeStage3DiagramAndVlm,
+  runVlmConsistencyGate,
+  type Stage3RunInput,
+  type Stage3RunResult,
+  type ValidationGateLogWriter,
+  type VlmGateInput,
+  type VlmGateResult,
+} from './stage3/vlm-consistency-gate.js';

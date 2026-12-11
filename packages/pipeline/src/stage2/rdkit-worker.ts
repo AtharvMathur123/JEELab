@@ -1,0 +1,273 @@
+import {
+  IdeationCompositionSchema,
+  QuestionDraftSchema,
+  SUB_BRANCH_TO_ROUTE,
+  ValidationGateLogSchema,
+  type IdeationComposition,
+  type QuestionDraft,
+  type ValidationGateLog,
+} from '@jeelab/shared';
+import {
+  assertSandboxPassed,
+  runRdkitSandbox,
+  type RdkitMoleculeSummary,
+  type RdkitSandboxExecutionResult,
+  type RdkitSandboxInput,
+  type SandboxExecutionOptions,
+} from '@jeelab/sandbox-orchestrator';
+import type { QuestionCostTracker } from '../llm/cost-tracker.js';
+import type {
+  LlmResponseMetadata,
+  PipelineProviders,
+  VerificationModelSpec,
+} from '../llm/provider.js';
+
+export const MAX_RDKIT_CIP_RECURSIVE_ITERATIONS = 100 as const;
+
+export class RdkitVerificationError extends Error {
+  readonly retryable = false as const;
+  readonly route = 'rdkit' as const;
+  readonly failureStage: string;
+  readonly errorType: string;
+  readonly traceback: string | null;
+
+  constructor(
+    message: string,
+    options: {
+      failureStage?: string;
+      errorType?: string;
+      traceback?: string | null;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'RdkitVerificationError';
+    this.failureStage = options.failureStage ?? 'rdkit_sandbox';
+    this.errorType = options.errorType ?? 'RdkitVerificationError';
+    this.traceback = options.traceback ?? null;
+  }
+}
+
+export interface RdkitWorkerInput {
+  composition: IdeationComposition;
+  providers: Pick<PipelineProviders, 'generator'>;
+  costTracker?: QuestionCostTracker;
+  runRdkitSandbox?: typeof runRdkitSandbox;
+  maxRecursiveIterations?: number;
+  sandboxOptions?: SandboxExecutionOptions;
+}
+
+export interface RdkitWorkerResult {
+  readonly route: 'rdkit';
+  readonly usedPythonSandbox: true;
+  readonly draft: QuestionDraft;
+  readonly modelSpec: VerificationModelSpec;
+  readonly sandboxOutput: Extract<RdkitSandboxExecutionResult, { ok: true }>;
+  readonly gateLog: ValidationGateLog;
+  readonly llmCalls: readonly LlmResponseMetadata[];
+}
+
+function validateCipCap(rawCap: number | undefined): number {
+  const cap = rawCap ?? MAX_RDKIT_CIP_RECURSIVE_ITERATIONS;
+  if (
+    !Number.isInteger(cap) ||
+    cap < 1 ||
+    cap > MAX_RDKIT_CIP_RECURSIVE_ITERATIONS
+  ) {
+    throw new RdkitVerificationError(
+      `RDKit AssignCIPLabels maxRecursiveIterations (${cap}) violates Section 5 Rule 3 cap [1, ${MAX_RDKIT_CIP_RECURSIVE_ITERATIONS}]`,
+      { failureStage: 'stage2_rdkit_policy', errorType: 'CipRecursionCapError' },
+    );
+  }
+  return cap;
+}
+
+function collectMoleculeSummaries(
+  output: Extract<RdkitSandboxExecutionResult, { ok: true }>,
+): RdkitMoleculeSummary[] {
+  const list: RdkitMoleculeSummary[] = [];
+  if (output.molecule) {
+    list.push(output.molecule);
+  }
+  if (Array.isArray(output.molecules)) {
+    list.push(...output.molecules);
+  } else if (output.molecules && typeof output.molecules === 'object') {
+    list.push(...Object.values(output.molecules));
+  }
+  if (Array.isArray(output.product_details)) {
+    list.push(...output.product_details);
+  }
+  return list;
+}
+
+function buildRdkitSandboxInput(
+  modelSpec: VerificationModelSpec,
+  cipCap: number,
+): RdkitSandboxInput {
+  const payload = modelSpec.rdkit_payload;
+  if (payload) {
+    return {
+      question_type: modelSpec.question_type,
+      smiles: payload.smiles,
+      molecules: payload.molecules,
+      reaction_smarts: payload.reaction_smarts,
+      steps: payload.steps,
+      options_smiles: payload.options_smiles,
+      correct_answer_smiles: payload.correct_answer_smiles,
+      render_svg: payload.render_svg ?? true,
+      max_recursive_iterations: cipCap,
+      strict_cip: true,
+    };
+  }
+
+  return {
+    script: modelSpec.verification_script,
+    question_type: modelSpec.question_type,
+    max_recursive_iterations: cipCap,
+    strict_cip: true,
+  };
+}
+
+/**
+ * Stage 2 Route B (`rdkitWorker`) for Organic Chemistry.
+ * Executes `Chem.SanitizeMol`, `AllChem.ReactionFromSmarts`, and capped
+ * `Chem.AssignCIPLabels(..., maxRecursiveIterations <= 100)` inside the hardened
+ * RDKit Docker sandbox BEFORE wrapping problem prose.
+ */
+export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(input.composition);
+  if (
+    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rdkit' ||
+    composition.verification_route !== 'rdkit'
+  ) {
+    throw new RdkitVerificationError(
+      `rdkitWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
+    );
+  }
+
+  const cipCap = validateCipCap(input.maxRecursiveIterations);
+
+  // 1. Generate SMILES / reaction model specification BEFORE prose wrapping
+  const modelRes = await input.providers.generator.generateVerificationModel(
+    { composition },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_code_model',
+      costTracker: input.costTracker,
+    },
+  );
+  const modelSpec = modelRes.data;
+
+  if (modelSpec.verification_route !== 'rdkit') {
+    throw new RdkitVerificationError(
+      `Generator returned incompatible verification_route "${modelSpec.verification_route}" for rdkitWorker`,
+      { failureStage: 'stage2_code_model' },
+    );
+  }
+
+  // 2. Hardened RDKit Docker sandbox execution BEFORE prose wrapping
+  const sandboxInput = buildRdkitSandboxInput(modelSpec, cipCap);
+  const executeRdkit = input.runRdkitSandbox ?? runRdkitSandbox;
+  const rawSandboxResult = await executeRdkit(sandboxInput, input.sandboxOptions);
+
+  if (!rawSandboxResult.ok) {
+    throw new RdkitVerificationError(
+      `RDKit sandbox verification failed (${rawSandboxResult.error_type}): ${rawSandboxResult.error}`,
+      {
+        failureStage: 'stage2_rdkit_sandbox',
+        errorType: rawSandboxResult.error_type,
+        traceback: rawSandboxResult.traceback || rawSandboxResult.stderr,
+      },
+    );
+  }
+
+  assertSandboxPassed(rawSandboxResult);
+
+  if (rawSandboxResult.cip_max_recursive_iterations > MAX_RDKIT_CIP_RECURSIVE_ITERATIONS) {
+    throw new RdkitVerificationError(
+      `RDKit sandbox reported uncapped CIP iterations: ${rawSandboxResult.cip_max_recursive_iterations}`,
+      { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
+    );
+  }
+
+  for (const molSummary of collectMoleculeSummaries(rawSandboxResult)) {
+    if (molSummary.cip_cap_exceeded) {
+      throw new RdkitVerificationError(
+        `RDKit CIP assignment exceeded maxRecursiveIterations=${molSummary.max_recursive_iterations} on "${molSummary.canonical_smiles}"`,
+        { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
+      );
+    }
+  }
+
+  if (sandboxInput.options_smiles && rawSandboxResult.distractors_verified !== true) {
+    throw new RdkitVerificationError(
+      'RDKit sandbox did not verify canonical uniqueness of options_smiles',
+      { failureStage: 'stage2_rdkit_sandbox', errorType: 'ValidationError' },
+    );
+  }
+
+  const renderedSvg = rawSandboxResult.diagram_svg ?? rawSandboxResult.reaction_svg ?? null;
+
+  // 3. Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
+  const proseRes = await input.providers.generator.wrapVerifiedProblemProse(
+    {
+      composition,
+      modelSpec,
+      sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
+      diagramSvg: renderedSvg,
+    },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_prose_wrap',
+      costTracker: input.costTracker,
+    },
+  );
+
+  const draft = QuestionDraftSchema.parse({
+    ...proseRes.data,
+    diagram_source: proseRes.data.diagram_source ?? renderedSvg,
+  });
+
+  if (draft.verification_route !== 'rdkit') {
+    throw new RdkitVerificationError(
+      `Wrapped draft verification_route "${draft.verification_route}" does not match "rdkit"`,
+      { failureStage: 'stage2_prose_consistency' },
+    );
+  }
+  if (draft.sub_branch !== 'organic_chem' || draft.subject !== 'Chemistry') {
+    throw new RdkitVerificationError(
+      `Wrapped draft taxonomy (${draft.subject}/${draft.sub_branch}) must be Chemistry/organic_chem`,
+      { failureStage: 'stage2_prose_consistency' },
+    );
+  }
+
+  const gateLog = ValidationGateLogSchema.parse({
+    question_id: composition.questionId,
+    gate_name: 'subject_verifier',
+    passed: true,
+    solver_a_assumptions: null,
+    solver_b_assumptions: null,
+    details: {
+      route: 'rdkit',
+      sub_branch: composition.sub_branch,
+      cip_max_recursive_iterations: rawSandboxResult.cip_max_recursive_iterations,
+      distractors_verified: rawSandboxResult.distractors_verified ?? true,
+      has_diagram_svg: Boolean(renderedSvg),
+      container_name: rawSandboxResult.containerName,
+      generator_model: modelRes.meta.model,
+    },
+  });
+
+  return {
+    route: 'rdkit',
+    usedPythonSandbox: true,
+    draft,
+    modelSpec,
+    sandboxOutput: rawSandboxResult,
+    gateLog,
+    llmCalls: [modelRes.meta, proseRes.meta],
+  };
+}

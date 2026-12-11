@@ -1,0 +1,462 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  runRdkitSandbox,
+  runSympySandbox,
+  type RdkitSandboxExecutionResult,
+  type SympySandboxExecutionResult,
+} from '@jeelab/sandbox-orchestrator';
+import { QuestionCostTracker } from '../src/llm/cost-tracker.js';
+import { createMockProviders } from '../src/llm/mock-providers.js';
+import { RagFactCheckError, runRagFactWorker } from '../src/stage2/rag-fact-worker.js';
+import { RdkitVerificationError, runRdkitWorker } from '../src/stage2/rdkit-worker.js';
+import { SympyVerificationError, runSympyWorker } from '../src/stage2/sympy-worker.js';
+import { createMockIdeationComposition, createMockQuestionDraft } from './helpers/mock-factories.js';
+
+describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', () => {
+  describe('sympyWorker (Rules 2 & 4 — Sandbox First Before Prose Wrapping)', () => {
+    it('executes code-first model -> SymPy sandbox -> prose wrap in strict sequence', async () => {
+      const callOrder: string[] = [];
+      const composition = createMockIdeationComposition({
+        sub_branch: 'physics',
+        question_type: 'numerical',
+      });
+      const baseProviders = createMockProviders();
+
+      const providers = {
+        generator: {
+          ...baseProviders.generator,
+          generateVerificationModel: vi.fn(async (input, ctx) => {
+            callOrder.push('generateVerificationModel');
+            return baseProviders.generator.generateVerificationModel(input, ctx);
+          }),
+          wrapVerifiedProblemProse: vi.fn(async (input, ctx) => {
+            callOrder.push('wrapVerifiedProblemProse');
+            return baseProviders.generator.wrapVerifiedProblemProse(input, ctx);
+          }),
+        },
+      };
+
+      const sandboxSpy = vi.fn(async (): Promise<SympySandboxExecutionResult> => {
+        callOrder.push('runSympySandbox');
+        return {
+          ok: true,
+          status: 'passed',
+          question_type: 'numerical',
+          stdout: 'ans=4',
+          stderr: '',
+          duration_ms: 15,
+          diagram_svg: null,
+          distractors_verified: true,
+          constants_verified: true,
+          tolerance_verified: true,
+          sanity_verified: true,
+          declared_constants: { g: 10 },
+          numerical_tolerance: { min: 3.99, max: 4.01 },
+          correct_keys: null,
+          correct_answer: { expr: '4', srepr: 'Integer(4)', numeric: 4 },
+          options: null,
+          sanity_checks: [{ name: 'ans > 0', passed: true }],
+          containerName: 'jeelab-sandbox-sympy-order-1',
+          image: 'jeelab-sympy-sandbox',
+          exitCode: 0,
+          timedOut: false,
+          oomKilled: false,
+          orchestratorDurationMs: 25,
+        };
+      });
+
+      const tracker = new QuestionCostTracker({ questionId: composition.questionId });
+      const result = await runSympyWorker({
+        composition,
+        providers,
+        costTracker: tracker,
+        runSympySandbox: sandboxSpy,
+      });
+
+      expect(callOrder).toEqual([
+        'generateVerificationModel',
+        'runSympySandbox',
+        'wrapVerifiedProblemProse',
+      ]);
+      expect(result.route).toBe('sympy');
+      expect(result.usedPythonSandbox).toBe(true);
+      expect(result.draft.numerical_tolerance).toEqual({ min: 3.99, max: 4.01 });
+      expect(result.gateLog.passed).toBe(true);
+      expect(tracker.getEntries()).toHaveLength(2);
+    });
+
+    it('fails hard and NEVER calls wrapVerifiedProblemProse when SymPy sandbox fails or distractors collide', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'math',
+        question_type: 'single_choice',
+      });
+      const baseProviders = createMockProviders();
+      const wrapSpy = vi.fn(baseProviders.generator.wrapVerifiedProblemProse);
+
+      const failingSandbox = vi.fn(async (): Promise<SympySandboxExecutionResult> => ({
+        ok: false,
+        status: 'error',
+        error_type: 'DistractorEquivalenceError',
+        error: 'Algebraically equivalent options detected: 1/sqrt(2) == sqrt(2)/2',
+        traceback: 'DistractorEquivalenceError: option A == option B',
+        stdout: '',
+        stderr: '',
+        duration_ms: 10,
+        containerName: 'jeelab-sandbox-sympy-fail-1',
+        image: 'jeelab-sympy-sandbox',
+        exitCode: 1,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 20,
+      }));
+
+      await expect(
+        runSympyWorker({
+          composition,
+          providers: {
+            generator: {
+              ...baseProviders.generator,
+              wrapVerifiedProblemProse: wrapSpy,
+            },
+          },
+          runSympySandbox: failingSandbox,
+        }),
+      ).rejects.toBeInstanceOf(SympyVerificationError);
+
+      expect(wrapSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects wrapped draft if it drops declared physical constants or mutates numerical_tolerance', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'physical_chem',
+        question_type: 'numerical',
+      });
+      const providers = createMockProviders({
+        wrapVerifiedProblemProse: () =>
+          createMockQuestionDraft({
+            sub_branch: 'physical_chem',
+            subject: 'Chemistry',
+            question_type: 'numerical',
+            options: null,
+            correct_answer: 4,
+            numerical_tolerance: { min: 3.99, max: 4.01 },
+            declared_constants: {}, // dropped g=10!
+          }),
+      });
+
+      const sandboxSpy = vi.fn(async (): Promise<SympySandboxExecutionResult> => ({
+        ok: true,
+        status: 'passed',
+        question_type: 'numerical',
+        stdout: '',
+        stderr: '',
+        duration_ms: 5,
+        diagram_svg: null,
+        distractors_verified: true,
+        constants_verified: true,
+        tolerance_verified: true,
+        sanity_verified: true,
+        declared_constants: { g: 10 },
+        numerical_tolerance: { min: 3.99, max: 4.01 },
+        containerName: 'jeelab-sandbox-sympy-const-1',
+        image: 'jeelab-sympy-sandbox',
+        exitCode: 0,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 12,
+      }));
+
+      await expect(
+        runSympyWorker({ composition, providers, runSympySandbox: sandboxSpy }),
+      ).rejects.toThrow(/omitted verified physical constant/i);
+    });
+
+    it('executes real hardened jeelab-sympy-sandbox Docker verification and blocks equivalent distractors before prose', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'physics',
+        question_type: 'single_choice',
+      });
+
+      const passingProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'sympy',
+          question_type: 'single_choice',
+          sub_branch: 'physics',
+          chapter: composition.chapter,
+          verification_script: [
+            'import sympy as sp',
+            'g = sp.Integer(10)',
+            'theta = sp.Symbol("theta", positive=True)',
+            'ans = sp.Rational(2, 3) * g * sp.sin(theta)',
+            'RESULT = {',
+            '    "correct_answer": "A",',
+            '    "correct_answer_expr": ans,',
+            '    "options": {',
+            '        "A": sp.Rational(2, 3) * g * sp.sin(theta),',
+            '        "B": g * sp.sin(theta),',
+            '        "C": sp.Rational(1, 2) * g * sp.sin(theta),',
+            '        "D": sp.Rational(1, 3) * g * sp.sin(theta),',
+            '    },',
+            '    "constants_used": {"g": 10},',
+            '    "sanity_checks": [{"name": "accel_positive", "expr": sp.Rational(2, 3) * g, "condition": "> 0"}],',
+            '}',
+          ].join('\n'),
+          declared_constants: { g: 10 },
+          numerical_tolerance: null,
+          expected_sanity_checks: ['accel_positive'],
+          correct_answer_preview: 'A',
+          modeling_notes: 'Real Docker SymPy verification test.',
+        }),
+      });
+
+      const okRes = await runSympyWorker({
+        composition,
+        providers: passingProviders,
+        runSympySandbox,
+      });
+      expect(okRes.sandboxOutput.ok).toBe(true);
+      expect(okRes.sandboxOutput.distractors_verified).toBe(true);
+      expect(okRes.sandboxOutput.constants_verified).toBe(true);
+      expect(okRes.draft.verification_route).toBe('sympy');
+
+      // Now test real Docker rejection on algebraically equivalent distractors: 1/sqrt(2) vs sqrt(2)/2
+      const badProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'sympy',
+          question_type: 'single_choice',
+          sub_branch: 'math',
+          chapter: 'Trigonometry',
+          verification_script: [
+            'import sympy as sp',
+            'RESULT = {',
+            '    "correct_answer": "A",',
+            '    "options": {',
+            '        "A": 1 / sp.sqrt(2),',
+            '        "B": sp.sqrt(2) / 2,',
+            '        "C": sp.Rational(1, 2),',
+            '        "D": sp.Integer(1),',
+            '    },',
+            '}',
+          ].join('\n'),
+          declared_constants: {},
+          numerical_tolerance: null,
+          expected_sanity_checks: [],
+          correct_answer_preview: 'A',
+          modeling_notes: 'Equivalent distractor trap.',
+        }),
+      });
+      const wrapSpy = vi.fn(badProviders.generator.wrapVerifiedProblemProse);
+
+      await expect(
+        runSympyWorker({
+          composition: createMockIdeationComposition({
+            sub_branch: 'math',
+            chapter: 'Trigonometry',
+            question_type: 'single_choice',
+          }),
+          providers: {
+            generator: {
+              ...badProviders.generator,
+              wrapVerifiedProblemProse: wrapSpy,
+            },
+          },
+          runSympySandbox,
+        }),
+      ).rejects.toThrow(/DistractorEquivalenceError/);
+      expect(wrapSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('rdkitWorker (Rules 2 & 3 — SanitizeMol, ReactionFromSmarts & Capped CIP)', () => {
+    it('enforces maxRecursiveIterations <= 100 and rejects cip_cap_exceeded before prose wrapping', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'organic_chem',
+        chapter: 'Haloalkanes and Haloarenes',
+        question_type: 'single_choice',
+      });
+      const providers = createMockProviders();
+
+      await expect(
+        runRdkitWorker({
+          composition,
+          providers,
+          maxRecursiveIterations: 101,
+        }),
+      ).rejects.toBeInstanceOf(RdkitVerificationError);
+
+      const wrapSpy = vi.fn(providers.generator.wrapVerifiedProblemProse);
+      const cappedExceededMock = vi.fn(async (): Promise<RdkitSandboxExecutionResult> => ({
+        ok: true,
+        status: 'passed',
+        cip_max_recursive_iterations: 100,
+        question_type: 'single_choice',
+        stdout: '',
+        stderr: '',
+        duration_ms: 12,
+        molecule: {
+          input_smiles: 'C12C3C4C1C5C2C3C45[C@H](C)F',
+          canonical_smiles: 'C12C3C4C1C5C2C3C45[C@H](C)F',
+          molecular_formula: 'C10H11F',
+          num_atoms: 11,
+          num_heavy_atoms: 11,
+          cip_cap_exceeded: true,
+          max_recursive_iterations: 100,
+          chiral_centers: [],
+          double_bond_stereo: [],
+          cip_labels: {},
+          bond_cip_labels: {},
+        },
+        distractors_verified: true,
+        containerName: 'jeelab-sandbox-rdkit-cap-1',
+        image: 'jeelab-rdkit-sandbox',
+        exitCode: 0,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 22,
+      }));
+
+      await expect(
+        runRdkitWorker({
+          composition,
+          providers: {
+            generator: {
+              ...providers.generator,
+              wrapVerifiedProblemProse: wrapSpy,
+            },
+          },
+          runRdkitSandbox: cappedExceededMock,
+        }),
+      ).rejects.toThrow(/exceeded maxRecursiveIterations/i);
+      expect(wrapSpy).not.toHaveBeenCalled();
+    });
+
+    it('executes real hardened jeelab-rdkit-sandbox for SanitizeMol, ReactionFromSmarts, and capped CIP', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'organic_chem',
+        chapter: 'Haloalkanes and Haloarenes',
+        question_type: 'single_choice',
+      });
+      const providers = createMockProviders();
+
+      const okRes = await runRdkitWorker({
+        composition,
+        providers,
+        runRdkitSandbox,
+      });
+      expect(okRes.route).toBe('rdkit');
+      expect(okRes.sandboxOutput.cip_max_recursive_iterations).toBe(100);
+      expect(okRes.sandboxOutput.distractors_verified).toBe(true);
+      expect(okRes.draft.diagram_source).toContain('<svg');
+
+      // Invalid valency SMILES fails SanitizeMol inside real Docker and skips prose wrapping
+      const invalidValencyProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'rdkit',
+          question_type: 'single_choice',
+          sub_branch: 'organic_chem',
+          chapter: 'Haloalkanes and Haloarenes',
+          verification_script: 'rdkit:pentavalent_carbon',
+          declared_constants: {},
+          numerical_tolerance: null,
+          expected_sanity_checks: ['SanitizeMol'],
+          correct_answer_preview: 'A',
+          rdkit_payload: {
+            smiles: 'C(C)(C)(C)(C)C',
+            render_svg: true,
+          },
+          modeling_notes: 'Invalid valency test.',
+        }),
+      });
+      const wrapSpy = vi.fn(invalidValencyProviders.generator.wrapVerifiedProblemProse);
+
+      await expect(
+        runRdkitWorker({
+          composition,
+          providers: {
+            generator: {
+              ...invalidValencyProviders.generator,
+              wrapVerifiedProblemProse: wrapSpy,
+            },
+          },
+          runRdkitSandbox,
+        }),
+      ).rejects.toThrow(/InvalidSmilesError/);
+      expect(wrapSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('ragFactWorker (Inorganic Chemistry — No Python Sandbox + Fact-Check Judge)', () => {
+    it('bypasses Python sandboxes, grounds synthesis in NCERT/JD_Lee chunks, and logs grounded proof', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'inorganic_chem',
+        chapter: 'Coordination Compounds',
+        question_type: 'multi_correct',
+      });
+      const providers = createMockProviders();
+      const tracker = new QuestionCostTracker({ questionId: composition.questionId });
+
+      const result = await runRagFactWorker({
+        composition,
+        providers,
+        costTracker: tracker,
+      });
+
+      expect(result.route).toBe('rag');
+      expect(result.usedPythonSandbox).toBe(false);
+      expect(result.factCheck.passed).toBe(true);
+      expect(result.groundedChunks).toHaveLength(2);
+      expect(result.gateLog.gate_name).toBe('subject_verifier');
+      expect(result.gateLog.passed).toBe(true);
+      expect(result.draft.verification_output.grounded).toBe(true);
+      expect(tracker.getEntries()).toHaveLength(2);
+    });
+
+    it('rejects hallucinated inorganic claims or unretrieved chunk citations via Fact-Check Judge', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'inorganic_chem',
+        chapter: 'p-Block Elements',
+        question_type: 'multi_correct',
+      });
+
+      const hallucinatingProviders = createMockProviders({
+        verifyInorganicFacts: () => ({
+          passed: false,
+          grounded_chunk_ids: [composition.inorganic_chunks[0]!.id],
+          hallucinated_claims: [
+            'Claimed BF3 is a stronger Lewis acid than BI3 (contradicts back-bonding NCERT chunk).',
+          ],
+          rationale: 'Draft contradicts retrieved NCERT 2p-2p pi back-bonding trend.',
+        }),
+      });
+
+      let caught: unknown;
+      try {
+        await runRagFactWorker({
+          composition,
+          providers: hallucinatingProviders,
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(RagFactCheckError);
+      expect((caught as RagFactCheckError).hallucinatedClaims).toHaveLength(1);
+
+      const unretrievedChunkProviders = createMockProviders({
+        verifyInorganicFacts: () => ({
+          passed: true,
+          grounded_chunk_ids: ['99999999-0001-4000-8000-000000000099'],
+          hallucinated_claims: [],
+          rationale: 'Fabricated chunk ID.',
+        }),
+      });
+
+      await expect(
+        runRagFactWorker({
+          composition,
+          providers: unretrievedChunkProviders,
+        }),
+      ).rejects.toThrow(/unretrieved chunk IDs/i);
+    });
+  });
+});

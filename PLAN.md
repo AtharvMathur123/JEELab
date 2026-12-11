@@ -397,7 +397,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/cost-tracker-and-providers.test.ts
     ```
 
-- [ ] **Task 3.4: Implement Stage 1 Syllabus-Locked Atomic Concept Sampler + `fast-check` property-based tests**
+- [x] **Task 3.4: Implement Stage 1 Syllabus-Locked Atomic Concept Sampler + `fast-check` property-based tests**
   - Create `stage1/atomic-concept-sampler.ts`:
     - Queries `atomic_concepts` strictly filtered by `syllabus_year = CURRENT_SYLLABUS_YEAR AND is_active = true`, plus 1 de-skinned blueprint from `pyq_blueprints`.
     - Enforces subject composition rules: Physics/Physical Chem (2–3 laws + 1 apparatus/system), Math (2–3 theorems/identities + 1 math object), Organic Chem (1 scaffold + 2–3 reaction steps/reagents), Inorganic Chem (2–3 NCERT/J.D. Lee chunks from `inorganic_knowledge_base`).
@@ -408,7 +408,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/atomic-concept-sampler.prop.test.ts
     ```
 
-- [ ] **Task 3.5: Implement Stage 2 Subject Router and `sympyWorker`, `rdkitWorker`, and `ragFactWorker`**
+- [x] **Task 3.5: Implement Stage 2 Subject Router and `sympyWorker`, `rdkitWorker`, and `ragFactWorker`**
   - Create `stage2/subject-router.ts` routing by `sub_branch` (`physics`/`math`/`physical_chem` → `sympyWorker`, `organic_chem` → `rdkitWorker`, `inorganic_chem` → `ragFactWorker`).
   - `sympy-worker.ts`: calls Phase 2 SymPy Docker sandbox first; only wraps problem statement/options/derivation prose if sandbox exits 0 with verified distractors, constants, and `numerical_tolerance` (Rule 2 & Rule 4).
   - `rdkit-worker.ts`: calls Phase 2 RDKit Docker sandbox for `SanitizeMol`, `ReactionFromSmarts`, and capped `AssignCIPLabels`.
@@ -418,7 +418,7 @@ JEELabv2/
     npx vitest run packages/pipeline/tests/subject-router.test.ts packages/pipeline/tests/sympy-rdkit-rag-workers.test.ts
     ```
 
-- [ ] **Task 3.6: Implement Stage 3 Programmatic Diagram Synthesis and VLM Consistency Gate**
+- [x] **Task 3.6: Implement Stage 3 Programmatic Diagram Synthesis and VLM Consistency Gate**
   - Create `stage3/diagram-synthesizer.ts` (invoking `sandboxes/rdkit` `MolDraw2DSVG` for chemistry or `sandboxes/sympy` SVG emitter for physics/math) and `stage3/vlm-consistency-gate.ts` (passes rendered diagram + problem text to VLM provider to verify labels, angles, circuits, and stereocenters match without overlap; logs verdict to `validation_gate_logs`).
   - **Verify:**
     ```bash

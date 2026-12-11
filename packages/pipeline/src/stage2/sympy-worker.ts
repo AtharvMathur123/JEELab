@@ -1,0 +1,287 @@
+import {
+  IdeationCompositionSchema,
+  NumericalToleranceSchema,
+  QuestionDraftSchema,
+  SUB_BRANCH_TO_ROUTE,
+  ValidationGateLogSchema,
+  type IdeationComposition,
+  type QuestionDraft,
+  type ValidationGateLog,
+} from '@jeelab/shared';
+import {
+  assertSandboxPassed,
+  runSympySandbox,
+  type SandboxExecutionOptions,
+  type SympySandboxExecutionResult,
+  type SympySandboxInput,
+} from '@jeelab/sandbox-orchestrator';
+import type { QuestionCostTracker } from '../llm/cost-tracker.js';
+import type {
+  LlmResponseMetadata,
+  PipelineProviders,
+  VerificationModelSpec,
+} from '../llm/provider.js';
+
+export class SympyVerificationError extends Error {
+  readonly retryable = false as const;
+  readonly route = 'sympy' as const;
+  readonly failureStage: string;
+  readonly errorType: string;
+  readonly traceback: string | null;
+
+  constructor(
+    message: string,
+    options: {
+      failureStage?: string;
+      errorType?: string;
+      traceback?: string | null;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'SympyVerificationError';
+    this.failureStage = options.failureStage ?? 'sympy_sandbox';
+    this.errorType = options.errorType ?? 'SympyVerificationError';
+    this.traceback = options.traceback ?? null;
+  }
+}
+
+export interface SympyWorkerInput {
+  composition: IdeationComposition;
+  providers: Pick<PipelineProviders, 'generator'>;
+  costTracker?: QuestionCostTracker;
+  runSympySandbox?: typeof runSympySandbox;
+  sandboxOptions?: SandboxExecutionOptions;
+}
+
+export interface SympyWorkerResult {
+  readonly route: 'sympy';
+  readonly usedPythonSandbox: true;
+  readonly draft: QuestionDraft;
+  readonly modelSpec: VerificationModelSpec;
+  readonly sandboxOutput: Extract<SympySandboxExecutionResult, { ok: true }>;
+  readonly gateLog: ValidationGateLog;
+  readonly llmCalls: readonly LlmResponseMetadata[];
+}
+
+const CHOICE_QUESTION_TYPES = new Set(['single_choice', 'multi_correct', 'match_list']);
+
+function isRenderableDiagramPrimitives(
+  value: Record<string, unknown> | undefined,
+): value is Record<string, unknown> {
+  return Boolean(value && Array.isArray(value.primitives));
+}
+
+function assertDeclaredConstantsPreserved(
+  expected: Record<string, number>,
+  actual: Record<string, number>,
+): void {
+  for (const [name, expectedVal] of Object.entries(expected)) {
+    if (!(name in actual)) {
+      throw new SympyVerificationError(
+        `Wrapped draft omitted verified physical constant "${name}" from declared_constants`,
+        { failureStage: 'stage2_prose_consistency', errorType: 'PhysicalConstantError' },
+      );
+    }
+    const actualVal = actual[name]!;
+    if (Math.abs(actualVal - expectedVal) > Math.max(1e-9, Math.abs(expectedVal) * 1e-6)) {
+      throw new SympyVerificationError(
+        `Wrapped draft mutated declared constant "${name}": expected ${expectedVal}, got ${actualVal}`,
+        { failureStage: 'stage2_prose_consistency', errorType: 'PhysicalConstantError' },
+      );
+    }
+  }
+}
+
+/**
+ * Stage 2 Route A (`sympyWorker`) for Physics, Mathematics, and Physical Chemistry.
+ * Enforces Section 5 Rules 2 & 4: executes the code-first SymPy script inside the
+ * hardened Docker sandbox BEFORE calling prose wrapping, failing hard on any error,
+ * equivalent distractors, missing physical constants, or invalid tolerance bounds.
+ */
+export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWorkerResult> {
+  const composition = IdeationCompositionSchema.parse(input.composition);
+  if (
+    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'sympy' ||
+    composition.verification_route !== 'sympy'
+  ) {
+    throw new SympyVerificationError(
+      `sympyWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      { failureStage: 'stage2_route_guard', errorType: 'SubjectRoutingError' },
+    );
+  }
+
+  // 1. Code-first modeling (NO prose written yet)
+  const modelRes = await input.providers.generator.generateVerificationModel(
+    { composition },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_code_model',
+      costTracker: input.costTracker,
+    },
+  );
+  const modelSpec = modelRes.data;
+
+  if (modelSpec.verification_route !== 'sympy') {
+    throw new SympyVerificationError(
+      `Generator returned incompatible verification_route "${modelSpec.verification_route}" for sympyWorker`,
+      { failureStage: 'stage2_code_model' },
+    );
+  }
+  if (!modelSpec.verification_script || modelSpec.verification_script.trim().length === 0) {
+    throw new SympyVerificationError('Generator returned empty SymPy verification_script', {
+      failureStage: 'stage2_code_model',
+    });
+  }
+  if (modelSpec.numerical_tolerance !== null) {
+    NumericalToleranceSchema.parse(modelSpec.numerical_tolerance);
+  }
+
+  // 2. Hardened SymPy Docker sandbox verification BEFORE prose wrapping
+  const sandboxInput: SympySandboxInput = {
+    script: modelSpec.verification_script,
+    question_type: modelSpec.question_type,
+    sub_branch: modelSpec.sub_branch,
+    declared_constants: modelSpec.declared_constants,
+    numerical_tolerance: modelSpec.numerical_tolerance,
+    options: modelSpec.options_preview,
+    correct_answer: modelSpec.correct_answer_preview,
+    expected_sanity_checks: modelSpec.expected_sanity_checks,
+    ...(isRenderableDiagramPrimitives(modelSpec.diagram_primitives)
+      ? { diagram_primitives: modelSpec.diagram_primitives }
+      : {}),
+  };
+
+  const executeSympy = input.runSympySandbox ?? runSympySandbox;
+  const rawSandboxResult = await executeSympy(sandboxInput, input.sandboxOptions);
+
+  if (!rawSandboxResult.ok) {
+    throw new SympyVerificationError(
+      `SymPy sandbox verification failed (${rawSandboxResult.error_type}): ${rawSandboxResult.error}`,
+      {
+        failureStage: 'stage2_sympy_sandbox',
+        errorType: rawSandboxResult.error_type,
+        traceback: rawSandboxResult.traceback || rawSandboxResult.stderr,
+      },
+    );
+  }
+
+  assertSandboxPassed(rawSandboxResult);
+
+  if (
+    CHOICE_QUESTION_TYPES.has(modelSpec.question_type) &&
+    rawSandboxResult.distractors_verified !== true
+  ) {
+    throw new SympyVerificationError(
+      `SymPy sandbox did not verify distractor non-equivalence for ${modelSpec.question_type}`,
+      { failureStage: 'stage2_sympy_sandbox', errorType: 'DistractorEquivalenceError' },
+    );
+  }
+
+  if (rawSandboxResult.constants_verified === false) {
+    throw new SympyVerificationError(
+      'SymPy sandbox rejected undeclared or mismatched physical constants',
+      { failureStage: 'stage2_sympy_sandbox', errorType: 'PhysicalConstantError' },
+    );
+  }
+
+  if (modelSpec.question_type === 'numerical') {
+    const tolCheck = NumericalToleranceSchema.safeParse(rawSandboxResult.numerical_tolerance);
+    if (rawSandboxResult.tolerance_verified !== true || !tolCheck.success) {
+      throw new SympyVerificationError(
+        'SymPy sandbox must verify finite [min, max] numerical_tolerance for numerical questions',
+        { failureStage: 'stage2_sympy_sandbox', errorType: 'ToleranceValidationError' },
+      );
+    }
+  }
+
+  if (rawSandboxResult.sanity_verified === false) {
+    throw new SympyVerificationError('SymPy sandbox domain sanity checks failed', {
+      failureStage: 'stage2_sympy_sandbox',
+      errorType: 'SanityCheckError',
+    });
+  }
+
+  // 3. Prose wrapping ONLY after sandbox passes with verified distractors, constants & tolerance
+  const proseRes = await input.providers.generator.wrapVerifiedProblemProse(
+    {
+      composition,
+      modelSpec,
+      sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
+      diagramSvg: rawSandboxResult.diagram_svg ?? null,
+    },
+    {
+      questionId: composition.questionId,
+      batchId: composition.batchId,
+      stage: 'stage2_prose_wrap',
+      costTracker: input.costTracker,
+    },
+  );
+
+  const draft = QuestionDraftSchema.parse(proseRes.data);
+  if (draft.verification_route !== 'sympy') {
+    throw new SympyVerificationError(
+      `Wrapped draft verification_route "${draft.verification_route}" does not match "sympy"`,
+      { failureStage: 'stage2_prose_consistency' },
+    );
+  }
+  if (draft.sub_branch !== composition.sub_branch || draft.subject !== composition.subject) {
+    throw new SympyVerificationError(
+      `Wrapped draft taxonomy (${draft.subject}/${draft.sub_branch}) mismatches ideation (${composition.subject}/${composition.sub_branch})`,
+      { failureStage: 'stage2_prose_consistency' },
+    );
+  }
+
+  const verifiedConstants = rawSandboxResult.declared_constants ?? modelSpec.declared_constants;
+  assertDeclaredConstantsPreserved(verifiedConstants, draft.declared_constants);
+
+  if (draft.question_type === 'numerical' && rawSandboxResult.numerical_tolerance) {
+    const tol = rawSandboxResult.numerical_tolerance;
+    if (
+      !draft.numerical_tolerance ||
+      Math.abs(draft.numerical_tolerance.min - tol.min) > 1e-9 ||
+      Math.abs(draft.numerical_tolerance.max - tol.max) > 1e-9
+    ) {
+      throw new SympyVerificationError(
+        'Wrapped numerical draft tolerance does not match SymPy-verified numerical_tolerance',
+        { failureStage: 'stage2_prose_consistency', errorType: 'ToleranceValidationError' },
+      );
+    }
+  }
+
+  if (CHOICE_QUESTION_TYPES.has(draft.question_type) && draft.distractors_verified !== true) {
+    throw new SympyVerificationError(
+      'Wrapped draft must preserve distractors_verified=true after SymPy verification',
+      { failureStage: 'stage2_prose_consistency', errorType: 'DistractorEquivalenceError' },
+    );
+  }
+
+  const gateLog = ValidationGateLogSchema.parse({
+    question_id: composition.questionId,
+    gate_name: 'subject_verifier',
+    passed: true,
+    solver_a_assumptions: null,
+    solver_b_assumptions: null,
+    details: {
+      route: 'sympy',
+      sub_branch: composition.sub_branch,
+      distractors_verified: rawSandboxResult.distractors_verified ?? true,
+      constants_verified: rawSandboxResult.constants_verified ?? true,
+      tolerance_verified: rawSandboxResult.tolerance_verified ?? true,
+      sanity_verified: rawSandboxResult.sanity_verified ?? true,
+      container_name: rawSandboxResult.containerName,
+      generator_model: modelRes.meta.model,
+    },
+  });
+
+  return {
+    route: 'sympy',
+    usedPythonSandbox: true,
+    draft,
+    modelSpec,
+    sandboxOutput: rawSandboxResult,
+    gateLog,
+    llmCalls: [modelRes.meta, proseRes.meta],
+  };
+}
