@@ -261,7 +261,7 @@ JEELabv2/
     docker build -t jeelab-rdkit-sandbox sandboxes/rdkit && docker run --rm --network=none jeelab-rdkit-sandbox pytest /app/tests/
     ```
 
-- [ ] **Task 2.5: Implement TypeScript Docker container orchestrator (`sandboxes/orchestrator/`)**
+- [x] **Task 2.5: Implement TypeScript Docker container orchestrator (`sandboxes/orchestrator/`)**
   - Create `sandboxes/orchestrator/src/sandbox-policy.ts`, `schemas.ts`, `docker-executor.ts`, and `index.ts`.
   - Spawns ephemeral containers using explicit hardening flags (Rule 3):
     `docker run --rm -i --name <unique_id> --network=none --memory=256m --memory-swap=256m --cpus=0.5 --pids-limit=64 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m --cap-drop=ALL --security-opt=no-new-privileges <image>`
@@ -271,7 +271,7 @@ JEELabv2/
     npx vitest run sandboxes/orchestrator/tests/sympy-sandbox.integration.test.ts sandboxes/orchestrator/tests/rdkit-sandbox.integration.test.ts
     ```
 
-- [ ] **Task 2.6: Write adversarial sandbox isolation & timeout security tests**
+- [x] **Task 2.6: Write adversarial sandbox isolation & timeout security tests**
   - Create `sandboxes/orchestrator/tests/isolation-security.test.ts` verifying against real Docker containers:
     1. Outbound socket/DNS/HTTP attempts inside Python script fail immediately (`--network=none`).
     2. Infinite loops (`while True: pass`) are killed cleanly at `<= 10.5s` and leave zero running containers (`docker ps`).
