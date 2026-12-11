@@ -110,35 +110,65 @@ export interface CreateGeminiProvidersOptions {
   requireDistinctSolverModels?: boolean;
 }
 
-const VerificationModelSpecSchema: z.ZodType<VerificationModelSpec> = z.object({
-  verification_route: z.enum(['sympy', 'rdkit']),
-  question_type: QuestionTypeSchema,
-  sub_branch: SubBranchSchema,
-  chapter: z.string().trim().min(1),
-  verification_script: z.string().trim().min(1),
-  declared_constants: z.record(z.string(), z.number().finite()),
-  numerical_tolerance: NumericalToleranceSchema.nullable(),
-  expected_sanity_checks: z.array(z.string().trim().min(1)),
-  correct_answer_preview: z.unknown(),
-  options_preview: z.unknown().optional(),
-  rdkit_payload: z
-    .object({
-      smiles: z.string().optional(),
-      molecules: z.union([z.record(z.string(), z.string()), z.array(z.string())]).optional(),
-      reaction_smarts: z.string().optional(),
-      steps: z.array(z.record(z.string(), z.unknown())).optional(),
-      options_smiles: z.record(z.string(), z.string()).optional(),
-      correct_answer_smiles: z.union([z.string(), z.array(z.string())]).optional(),
-      render_svg: z.boolean().optional(),
-    })
-    .optional(),
-  diagram_primitives: z.record(z.string(), z.unknown()).optional(),
-  modeling_notes: z.string().trim().min(1),
-});
+function nullToUndefined(value: unknown): unknown {
+  return value === null ? undefined : value;
+}
+
+const VerificationModelSpecSchema: z.ZodType<VerificationModelSpec> = z
+  .object({
+    verification_route: z.enum(['sympy', 'rdkit']),
+    question_type: QuestionTypeSchema,
+    sub_branch: SubBranchSchema,
+    chapter: z.string().trim().min(1),
+    verification_script: z.string().trim().min(1),
+    declared_constants: z.record(z.string(), z.number().finite()),
+    numerical_tolerance: NumericalToleranceSchema.nullable(),
+    expected_sanity_checks: z.array(z.string().trim().min(1)),
+    correct_answer_preview: z.unknown(),
+    options_preview: z.preprocess(nullToUndefined, z.unknown().optional()),
+    rdkit_payload: z.preprocess(
+      nullToUndefined,
+      z
+        .object({
+          smiles: z.string().optional(),
+          molecules: z.union([z.record(z.string(), z.string()), z.array(z.string())]).optional(),
+          reaction_smarts: z.string().optional(),
+          steps: z.array(z.record(z.string(), z.unknown())).optional(),
+          options_smiles: z.record(z.string(), z.string()).optional(),
+          correct_answer_smiles: z.union([z.string(), z.array(z.string())]).optional(),
+          render_svg: z.boolean().optional(),
+        })
+        .optional(),
+    ),
+    diagram_primitives: z.preprocess(
+      nullToUndefined,
+      z.record(z.string(), z.unknown()).optional(),
+    ),
+    modeling_notes: z.string().trim().min(1),
+  })
+  .superRefine((spec, ctx) => {
+    if (
+      spec.verification_route === 'sympy' &&
+      (spec.question_type === 'single_choice' ||
+        spec.question_type === 'multi_correct' ||
+        spec.question_type === 'match_list')
+    ) {
+      if (spec.options_preview === undefined || spec.options_preview === null) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['options_preview'],
+          message: `SymPy ${spec.question_type} VerificationModelSpec requires non-null options_preview`,
+        });
+      }
+    }
+  });
 
 const RepairedDraftPayloadSchema: z.ZodType<RepairedDraftPayload> = z.object({
   draft: QuestionDraftSchema,
-  updatedVerificationSpec: VerificationModelSpecSchema.optional(),
+  updatedVerificationSpec: z.preprocess(
+    nullToUndefined,
+    VerificationModelSpecSchema.optional(),
+  ),
   repairSummary: z.string().trim().min(1),
 });
 
@@ -271,16 +301,19 @@ const VERIFICATION_MODEL_SPEC_CONTRACT = [
   '  "numerical_tolerance": { "min": <number>, "max": <number> } | null,',
   '  "expected_sanity_checks": ["<sanity_check_name>"],',
   '  "correct_answer_preview": <number | string | string[] | object>,',
-  '  "options_preview": [{"key": "A", "text": "<pure SymPy expression string without LaTeX>"}] (optional; omit or match RESULT["options"]),',
-  '  "rdkit_payload": { "smiles": "<SMILES>", "molecules": {"A": "<SMILES>"} | ["<SMILES>"], "reaction_smarts": "<SMARTS>", "steps": [{}], "options_smiles": {"A": "<SMILES>"}, "correct_answer_smiles": "<SMILES>" | ["<SMILES>"], "render_svg": true } (optional; required for rdkit route),',
-  '  "diagram_primitives": { "width": 480, "height": 300, "title": "<title>", "primitives": [{"type": "line|arrow|vector|rect|mass|circle|pulley|ellipse|polygon|polyline|curve|arc|text|axes|resistor|spring|capacitor|inductor|battery|lens|mirror", "...": "..."}] } (optional; for sympy SVG diagrams),',
+  '  "options_preview": { "A": "<pure_sympy_expr>", "B": "<pure_sympy_expr>", ... } (REQUIRED non-null expression map for any non-numerical sympy question_type; omit for numerical),',
+  '  "rdkit_payload": { "smiles": "<SMILES>", "molecules": {"A": "<SMILES>"} | ["<SMILES>"], "reaction_smarts": "<SMARTS>", "steps": [{}], "options_smiles": {"A": "<SMILES>"}, "correct_answer_smiles": "<SMILES>" | ["<SMILES>"], "render_svg": true } (optional; required for rdkit route, omit if unused),',
+  '  "diagram_primitives": { "width": 480, "height": 300, "title": "<title>", "primitives": [{"type": "line|arrow|vector|rect|mass|circle|pulley|ellipse|polygon|polyline|curve|arc|text|axes|resistor|spring|capacitor|inductor|battery|lens|mirror", "...": "..."}] } (optional; omit rather than setting to null),',
   '  "modeling_notes": "<non-empty string>"',
   '}',
   'Rules:',
   '- Match verification_route, question_type, sub_branch, and chapter from the input composition.',
   '- For sympy: script must import sympy as sp and assign RESULT = {"correct_answer": ..., "correct_answer_expr": ..., "constants_used": {...}, "sanity_checks": [{"name": "...", "expr": ..., "condition": "> 0" | ">= 0" | "< 0" | "<= 0" | "!= 0" | "real" | "finite" | "probability"}]}.',
-  '- For numerical: numerical_tolerance MUST be {"min": <number>, "max": <number>} with min < correct_answer_preview < max and min < max, and RESULT["numerical_tolerance"] must match it.',
-  '- For choice types (single_choice, multi_correct, match_list): numerical_tolerance MUST be null, RESULT["options"] and options_preview must use pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct.',
+  '- For numerical: numerical_tolerance MUST be {"min": <number>, "max": <number>} with min < correct_answer_preview < max and min < max, omit options_preview, and match RESULT["numerical_tolerance"].',
+  '- For ANY non-numerical sympy question_type (single_choice, multi_correct, match_list, paragraph): numerical_tolerance MUST be null, and you MUST populate non-null options_preview AND matching RESULT["options"] using pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct.',
+  '- Example single_choice/multi_correct: "options_preview": {"A": "2*g*h", "B": "g*h", "C": "g*h/2", "D": "4*g*h"}, "correct_answer_preview": "A" (or ["A", "C"] for multi_correct).',
+  '- Example match_list: "options_preview": {"A": "(1, 2, 3, 4)", "B": "(2, 1, 4, 3)", "C": "(3, 4, 1, 2)", "D": "(4, 3, 2, 1)"}, "correct_answer_preview": "A" (or {"left": {"P": "m*g", "Q": "2*m*g"}, "right": {"1": "m*g", "2": "2*m*g"}} with "correct_answer_preview": {"P": "1", "Q": "2"}).',
+  '- Never set optional fields (diagram_primitives, rdkit_payload) to null; omit them when unused.',
   '- Every physical constant used numerically (e.g. g, R, pi, G, c, h, k_B, N_A, e, epsilon_0, mu_0) MUST appear with its exact numeric value in both declared_constants and RESULT["constants_used"].',
   '- expected_sanity_checks must only list check "name" strings executed in RESULT["sanity_checks"] (or []).',
 ].join('\n');
@@ -325,11 +358,19 @@ const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
   'Return ONLY a raw JSON object matching this exact RepairedDraftPayload schema (no markdown fences):',
   '{',
   '  "draft": <complete QuestionDraft object with ALL required fields>,',
-  '  "updatedVerificationSpec": <optional complete VerificationModelSpec object; include ONLY if SymPy/RDKit script, options_preview, constants, tolerance, or diagram_primitives changed>,',
+  '  "updatedVerificationSpec": <optional COMPLETE VerificationModelSpec object; include ONLY if SymPy/RDKit script, options_preview, constants, tolerance, or diagram_primitives changed>,',
   '  "repairSummary": "<non-empty string explaining the exact fix>"',
   '}',
+  'Repair Rules:',
+  '- If updatedVerificationSpec is present, it MUST be the COMPLETE VerificationModelSpec object with ALL required fields (verification_route, question_type, sub_branch, chapter, verification_script, declared_constants, numerical_tolerance, expected_sanity_checks, correct_answer_preview, modeling_notes, plus non-null options_preview for non-numerical sympy questions) — NEVER a partial diff.',
+  '- Omit unused optional fields (such as updatedVerificationSpec, diagram_primitives, rdkit_payload) rather than setting them to null.',
+  '- For any non-numerical sympy updatedVerificationSpec, always include non-null options_preview (e.g. single_choice: {"A": "2*g*h", "B": "g*h", "C": "g*h/2", "D": "4*g*h"}; match_list: {"A": "(1, 2, 3, 4)", "B": "(2, 1, 4, 3)", "C": "(3, 4, 1, 2)", "D": "(4, 3, 2, 1)"}) matching RESULT["options"].',
   '',
+  'QuestionDraft schema for "draft":',
   QUESTION_DRAFT_CONTRACT,
+  '',
+  'VerificationModelSpec schema when "updatedVerificationSpec" is included:',
+  VERIFICATION_MODEL_SPEC_CONTRACT,
 ].join('\n');
 
 const VLM_CONSISTENCY_CONTRACT = [

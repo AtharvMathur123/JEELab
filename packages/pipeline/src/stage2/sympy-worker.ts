@@ -66,6 +66,171 @@ export interface SympyWorkerResult {
 
 const CHOICE_QUESTION_TYPES = new Set(['single_choice', 'multi_correct', 'match_list']);
 
+function extractSympyExprFromOptionItem(item: unknown): unknown {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return item;
+  }
+  const obj = item as Record<string, unknown>;
+  if ('expr' in obj) {
+    return 'symbols' in obj ? { expr: obj.expr, symbols: obj.symbols } : obj.expr;
+  }
+  if ('srepr' in obj) {
+    return { srepr: obj.srepr };
+  }
+  if ('value' in obj) {
+    return obj.value;
+  }
+  if ('text' in obj) {
+    return obj.text;
+  }
+  return item;
+}
+
+function normalizeFlatOptionCollection(raw: unknown): Record<string, unknown> | null {
+  if (Array.isArray(raw)) {
+    const out: Record<string, unknown> = {};
+    for (let idx = 0; idx < raw.length; idx += 1) {
+      const item = raw[idx];
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const obj = item as Record<string, unknown>;
+        const keyCandidate = obj.key ?? obj.id ?? obj.label;
+        const key =
+          typeof keyCandidate === 'string' || typeof keyCandidate === 'number'
+            ? String(keyCandidate).trim()
+            : String(idx);
+        out[key] = extractSympyExprFromOptionItem(obj);
+      } else {
+        out[String(idx)] = item;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  if (raw && typeof raw === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      out[key] = extractSympyExprFromOptionItem(val);
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  }
+
+  return null;
+}
+
+function scriptDefinesResultOptions(script: string): boolean {
+  return /(?:['"]options['"]\s*:|RESULT\s*\[\s*['"]options['"]\s*\])/i.test(script);
+}
+
+function isLeftRightMap(value: unknown): value is { left: unknown; right: unknown } {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      'left' in value &&
+      'right' in value,
+  );
+}
+
+/**
+ * Normalizes `modelSpec.options_preview` into the exact structure accepted by
+ * `sandboxes/sympy/validators.py` (`_normalize_options` and `verify_distractors`),
+ * converting `{ key, text }` arrays and `{ list_i, list_ii, choices }` shapes
+ * and ensuring `null` is never passed for choice questions.
+ */
+export function normalizeSympyOptionsForSandbox(
+  modelSpec: Pick<
+    VerificationModelSpec,
+    'question_type' | 'options_preview' | 'correct_answer_preview' | 'verification_script'
+  >,
+): unknown {
+  const { question_type, options_preview, correct_answer_preview, verification_script } =
+    modelSpec;
+
+  if (question_type === 'numerical') {
+    return undefined;
+  }
+
+  const hasScriptOptions = scriptDefinesResultOptions(verification_script);
+
+  if (options_preview === undefined || options_preview === null) {
+    if (CHOICE_QUESTION_TYPES.has(question_type) && !hasScriptOptions) {
+      throw new SympyVerificationError(
+        `SymPy ${question_type} requires non-null options in options_preview or RESULT["options"]`,
+        { failureStage: 'stage2_code_model', errorType: 'DistractorEquivalenceError' },
+      );
+    }
+    return undefined;
+  }
+
+  if (
+    question_type === 'match_list' &&
+    typeof options_preview === 'object' &&
+    !Array.isArray(options_preview)
+  ) {
+    const obj = options_preview as Record<string, unknown>;
+
+    if ('list_i' in obj && 'list_ii' in obj) {
+      if (
+        Array.isArray(obj.choices) &&
+        obj.choices.length >= 2 &&
+        typeof correct_answer_preview === 'string'
+      ) {
+        const flatChoices = normalizeFlatOptionCollection(obj.choices);
+        if (flatChoices) {
+          return flatChoices;
+        }
+      }
+
+      const left = normalizeFlatOptionCollection(obj.list_i);
+      const right = normalizeFlatOptionCollection(obj.list_ii);
+      if (left && right) {
+        // runner.py's _verify_matching_options_if_both calls _normalize_options on both
+        // stdin and script options; omit stdin when script already provides RESULT["options"].
+        return hasScriptOptions ? undefined : { left, right };
+      }
+    }
+
+    if (isLeftRightMap(obj)) {
+      const left = normalizeFlatOptionCollection(obj.left);
+      const right = normalizeFlatOptionCollection(obj.right);
+      if (left && right) {
+        return hasScriptOptions ? undefined : { left, right };
+      }
+    }
+  }
+
+  if (
+    question_type === 'paragraph' &&
+    typeof options_preview === 'object' &&
+    !Array.isArray(options_preview) &&
+    'stem' in (options_preview as Record<string, unknown>) &&
+    'sub_questions' in (options_preview as Record<string, unknown>)
+  ) {
+    const sqList = (options_preview as Record<string, unknown>).sub_questions;
+    if (Array.isArray(sqList) && typeof correct_answer_preview === 'string') {
+      const firstWithOptions = sqList.find(
+        (sq) =>
+          sq &&
+          typeof sq === 'object' &&
+          Array.isArray((sq as Record<string, unknown>).options),
+      ) as Record<string, unknown> | undefined;
+      if (firstWithOptions) {
+        return normalizeFlatOptionCollection(firstWithOptions.options) ?? undefined;
+      }
+    }
+    return undefined;
+  }
+
+  const normalized = normalizeFlatOptionCollection(options_preview);
+  if (!normalized && CHOICE_QUESTION_TYPES.has(question_type) && !hasScriptOptions) {
+    throw new SympyVerificationError(
+      `SymPy ${question_type} options_preview cannot be empty when RESULT["options"] is absent`,
+      { failureStage: 'stage2_code_model', errorType: 'DistractorEquivalenceError' },
+    );
+  }
+  return normalized ?? undefined;
+}
+
 function isRenderableDiagramPrimitives(
   value: Record<string, unknown> | undefined,
 ): value is Record<string, unknown> {
@@ -125,6 +290,8 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     NumericalToleranceSchema.parse(modelSpec.numerical_tolerance);
   }
 
+  const normalizedOptions = normalizeSympyOptionsForSandbox(modelSpec);
+
   // Hardened SymPy Docker sandbox verification BEFORE prose wrapping
   const sandboxInput: SympySandboxInput = {
     script: modelSpec.verification_script,
@@ -132,7 +299,7 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     sub_branch: modelSpec.sub_branch,
     declared_constants: modelSpec.declared_constants,
     numerical_tolerance: modelSpec.numerical_tolerance,
-    options: modelSpec.options_preview,
+    ...(normalizedOptions !== undefined ? { options: normalizedOptions } : {}),
     correct_answer: modelSpec.correct_answer_preview,
     expected_sanity_checks: modelSpec.expected_sanity_checks,
     ...(isRenderableDiagramPrimitives(modelSpec.diagram_primitives)

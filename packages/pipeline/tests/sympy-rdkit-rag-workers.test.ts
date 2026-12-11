@@ -9,7 +9,11 @@ import { QuestionCostTracker } from '../src/llm/cost-tracker.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
 import { RagFactCheckError, runRagFactWorker } from '../src/stage2/rag-fact-worker.js';
 import { RdkitVerificationError, runRdkitWorker } from '../src/stage2/rdkit-worker.js';
-import { SympyVerificationError, runSympyWorker } from '../src/stage2/sympy-worker.js';
+import {
+  SympyVerificationError,
+  normalizeSympyOptionsForSandbox,
+  runSympyWorker,
+} from '../src/stage2/sympy-worker.js';
 import { createMockIdeationComposition, createMockQuestionDraft } from './helpers/mock-factories.js';
 
 describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', () => {
@@ -264,6 +268,207 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
         }),
       ).rejects.toThrow(/DistractorEquivalenceError/);
       expect(wrapSpy).not.toHaveBeenCalled();
+    });
+
+    it('normalizes {key, text} arrays and match_list {list_i, list_ii, choices} options for SymPy sandbox and never passes null options for choice questions', async () => {
+      // 1. [{ key, text }] array -> flat { A: expr, ... } map verified in real Docker SymPy
+      const keyTextNormalized = normalizeSympyOptionsForSandbox({
+        question_type: 'single_choice',
+        verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+        correct_answer_preview: 'A',
+        options_preview: [
+          { key: 'A', text: '2*g' },
+          { key: 'B', text: 'g' },
+          { key: 'C', text: 'g/2' },
+          { key: 'D', text: '4*g' },
+        ],
+      });
+      expect(keyTextNormalized).toEqual({
+        A: '2*g',
+        B: 'g',
+        C: 'g/2',
+        D: '4*g',
+      });
+
+      const choiceComp = createMockIdeationComposition({
+        sub_branch: 'physics',
+        question_type: 'single_choice',
+      });
+      const choiceProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'sympy',
+          question_type: 'single_choice',
+          sub_branch: 'physics',
+          chapter: choiceComp.chapter,
+          verification_script: [
+            'import sympy as sp',
+            'g = sp.Integer(10)',
+            'theta = sp.Symbol("theta", positive=True)',
+            'ans = 2 * g * sp.sin(theta)',
+            'RESULT = {',
+            '    "correct_answer": "A",',
+            '    "correct_answer_expr": ans,',
+            '    "constants_used": {"g": 10},',
+            '    "sanity_checks": [{"name": "pos", "expr": 2 * g, "condition": "> 0"}],',
+            '}',
+          ].join('\n'),
+          declared_constants: { g: 10 },
+          numerical_tolerance: null,
+          expected_sanity_checks: ['pos'],
+          correct_answer_preview: 'A',
+          options_preview: [
+            { key: 'A', text: '20*sin(theta)' },
+            { key: 'B', text: '10*sin(theta)' },
+            { key: 'C', text: '5*sin(theta)' },
+            { key: 'D', text: '40*sin(theta)' },
+          ],
+          modeling_notes: 'Array of {key, text} SymPy options.',
+        }),
+      });
+      const choiceRes = await runSympyWorker({
+        composition: choiceComp,
+        providers: choiceProviders,
+        runSympySandbox,
+      });
+      expect(choiceRes.sandboxOutput.ok).toBe(true);
+      expect(choiceRes.sandboxOutput.distractors_verified).toBe(true);
+
+      // 2. match_list { list_i, list_ii } without choices -> { left, right } verified in real Docker SymPy
+      const matchLeftRight = normalizeSympyOptionsForSandbox({
+        question_type: 'match_list',
+        verification_script: 'import sympy as sp\nRESULT = {"correct_answer": {"P": "1", "Q": "2"}}',
+        correct_answer_preview: { P: '1', Q: '2' },
+        options_preview: {
+          list_i: [
+            { key: 'P', text: 'g' },
+            { key: 'Q', text: '2*g' },
+          ],
+          list_ii: [
+            { key: '1', text: '10' },
+            { key: '2', text: '20' },
+          ],
+        },
+      });
+      expect(matchLeftRight).toEqual({
+        left: { P: 'g', Q: '2*g' },
+        right: { '1': '10', '2': '20' },
+      });
+
+      const matchComp = createMockIdeationComposition({
+        sub_branch: 'physics',
+        question_type: 'match_list',
+      });
+      const matchProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'sympy',
+          question_type: 'match_list',
+          sub_branch: 'physics',
+          chapter: matchComp.chapter,
+          verification_script: [
+            'import sympy as sp',
+            'g = sp.Integer(10)',
+            'RESULT = {',
+            '    "correct_answer": {"P": "1", "Q": "2"},',
+            '    "constants_used": {"g": 10},',
+            '}',
+          ].join('\n'),
+          declared_constants: { g: 10 },
+          numerical_tolerance: null,
+          expected_sanity_checks: [],
+          correct_answer_preview: { P: '1', Q: '2' },
+          options_preview: {
+            list_i: [
+              { key: 'P', text: 'g' },
+              { key: 'Q', text: '2*g' },
+            ],
+            list_ii: [
+              { key: '1', text: '10' },
+              { key: '2', text: '20' },
+            ],
+          },
+          modeling_notes: 'Match list {list_i, list_ii} normalization test.',
+        }),
+        wrapVerifiedProblemProse: ({ composition, modelSpec, sandboxOutput }) =>
+          createMockQuestionDraft({
+            batch_id: composition.batchId,
+            sub_branch: 'physics',
+            subject: 'Physics',
+            chapter: composition.chapter,
+            question_type: 'match_list',
+            options: {
+              list_i: [
+                { key: 'P', text: '$g$' },
+                { key: 'Q', text: '$2g$' },
+              ],
+              list_ii: [
+                { key: '1', text: '$10$' },
+                { key: '2', text: '$20$' },
+              ],
+            },
+            correct_answer: { P: '1', Q: '2' },
+            numerical_tolerance: null,
+            declared_constants: { g: 10 },
+            verification_route: 'sympy',
+            verification_script: modelSpec.verification_script,
+            verification_output: sandboxOutput,
+            distractors_verified: true,
+          }),
+      });
+      const matchRes = await runSympyWorker({
+        composition: matchComp,
+        providers: matchProviders,
+        runSympySandbox,
+      });
+      expect(matchRes.sandboxOutput.ok).toBe(true);
+      expect(matchRes.sandboxOutput.distractors_verified).toBe(true);
+
+      // 3. match_list { list_i, list_ii, choices } with string answer -> flat choices map
+      expect(
+        normalizeSympyOptionsForSandbox({
+          question_type: 'match_list',
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+          correct_answer_preview: 'A',
+          options_preview: {
+            list_i: [{ key: 'P', text: '1' }],
+            list_ii: [{ key: '1', text: '1' }],
+            choices: [
+              { key: 'A', text: '(1, 2)' },
+              { key: 'B', text: '(2, 1)' },
+            ],
+          },
+        }),
+      ).toEqual({
+        A: '(1, 2)',
+        B: '(2, 1)',
+      });
+
+      // 4. Null options for choice questions fail fast when RESULT["options"] is absent, and never forward null
+      expect(() =>
+        normalizeSympyOptionsForSandbox({
+          question_type: 'single_choice',
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+          correct_answer_preview: 'A',
+          options_preview: null,
+        }),
+      ).toThrow(SympyVerificationError);
+
+      expect(
+        normalizeSympyOptionsForSandbox({
+          question_type: 'single_choice',
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A", "options": {"A": 1, "B": 2}}',
+          correct_answer_preview: 'A',
+          options_preview: null,
+        }),
+      ).toBeUndefined();
+
+      expect(
+        normalizeSympyOptionsForSandbox({
+          question_type: 'numerical',
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": 4}',
+          correct_answer_preview: 4,
+          options_preview: null,
+        }),
+      ).toBeUndefined();
     });
   });
 

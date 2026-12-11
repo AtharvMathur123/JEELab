@@ -134,6 +134,7 @@ export {
 export {
   SympyVerificationError,
   executeSympyModelVerificationAndWrapProse,
+  normalizeSympyOptionsForSandbox,
   runSympyWorker,
   type SympyWorkerInput,
   type SympyWorkerResult,

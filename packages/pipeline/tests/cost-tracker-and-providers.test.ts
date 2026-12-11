@@ -849,12 +849,16 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(instructions[0]).toContain('"declared_constants"');
     expect(instructions[0]).toContain('"numerical_tolerance"');
     expect(instructions[0]).toContain('"diagram_primitives"');
+    expect(instructions[0]).toContain('Example single_choice/multi_correct');
+    expect(instructions[0]).toContain('Example match_list');
     expect(instructions[1]).toContain('"solution_steps"');
     expect(instructions[1]).toContain('"distractors_verified"');
     expect(instructions[2]).toContain('"verification_route"');
     expect(instructions[2]).toContain('"atomic_concepts"');
     expect(instructions[3]).toContain('"updatedVerificationSpec"');
     expect(instructions[3]).toContain('"repairSummary"');
+    expect(instructions[3]).toContain('COMPLETE VerificationModelSpec');
+    expect(instructions[3]).toContain('Omit unused optional fields');
     expect(instructions[4]).toContain('"solver_id": "solver_a"');
     expect(instructions[4]).toContain('"reasoning_before_code"');
     expect(instructions[4]).toContain('"ambiguity_notes"');
@@ -866,6 +870,162 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(instructions[7]).toContain('"contradicts_verifier"');
     expect(instructions[8]).toContain('"grounded_chunk_ids"');
     expect(instructions[8]).toContain('"hallucinated_claims"');
+  });
+
+  it('enforces non-null options_preview on SymPy choice/match_list specs and normalizes diagram_primitives: null in repairDraft', async () => {
+    const physicsComp = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'numerical',
+    });
+    const physicsDraft = createMockQuestionDraft({
+      batch_id: physicsComp.batchId,
+      sub_branch: 'physics',
+      subject: 'Physics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      verification_route: 'sympy',
+      diagram_source: null,
+    });
+
+    const mockGenerate = vi
+      .fn()
+      // 1. repairDraft with updatedVerificationSpec.diagram_primitives: null -> normalized to undefined
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          draft: physicsDraft,
+          updatedVerificationSpec: {
+            verification_route: 'sympy',
+            question_type: 'single_choice',
+            sub_branch: 'physics',
+            chapter: physicsComp.chapter,
+            verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+            declared_constants: { g: 10 },
+            numerical_tolerance: null,
+            expected_sanity_checks: [],
+            correct_answer_preview: 'A',
+            options_preview: { A: '2*g', B: 'g', C: 'g/2', D: '4*g' },
+            diagram_primitives: null,
+            rdkit_payload: null,
+            modeling_notes: 'Complete spec with null diagram_primitives.',
+          },
+          repairSummary: 'Switched to single_choice with distinct options.',
+        }),
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      })
+      // 2. repairDraft with updatedVerificationSpec: null -> normalized to undefined
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          draft: physicsDraft,
+          updatedVerificationSpec: null,
+          repairSummary: 'Prose-only fix.',
+        }),
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      })
+      // 3. repairDraft with partial updatedVerificationSpec -> rejected
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          draft: physicsDraft,
+          updatedVerificationSpec: {
+            verification_script: 'import sympy as sp\nRESULT = {"correct_answer": 4}',
+          },
+          repairSummary: 'Partial diff should be rejected.',
+        }),
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      })
+      // 4. generateVerificationModel for single_choice with options_preview: null -> rejected
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          verification_route: 'sympy',
+          question_type: 'single_choice',
+          sub_branch: 'physics',
+          chapter: physicsComp.chapter,
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+          declared_constants: { g: 10 },
+          numerical_tolerance: null,
+          expected_sanity_checks: [],
+          correct_answer_preview: 'A',
+          options_preview: null,
+          modeling_notes: 'Missing options_preview for single_choice.',
+        }),
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      })
+      // 5. generateVerificationModel for match_list with valid options_preview -> passes
+      .mockResolvedValueOnce({
+        text: JSON.stringify({
+          verification_route: 'sympy',
+          question_type: 'match_list',
+          sub_branch: 'physics',
+          chapter: physicsComp.chapter,
+          verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+          declared_constants: { g: 10 },
+          numerical_tolerance: null,
+          expected_sanity_checks: [],
+          correct_answer_preview: 'A',
+          options_preview: {
+            A: '(1, 2, 3, 4)',
+            B: '(2, 1, 4, 3)',
+            C: '(3, 4, 1, 2)',
+            D: '(4, 3, 2, 1)',
+          },
+          diagram_primitives: null,
+          modeling_notes: 'Match list spec.',
+        }),
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      });
+
+    const providers = createGeminiProviders({
+      client: { models: { generateContent: mockGenerate, embedContent: vi.fn() } },
+    });
+
+    const repaired1 = await providers.generator.repairDraft({
+      composition: physicsComp,
+      previousDraft: physicsDraft,
+      failureStage: 'stage2_sympy_sandbox',
+      feedback: 'Fix options',
+      attempt: 1,
+    });
+    expect(repaired1.data.updatedVerificationSpec).toBeDefined();
+    expect(repaired1.data.updatedVerificationSpec?.diagram_primitives).toBeUndefined();
+    expect(repaired1.data.updatedVerificationSpec?.rdkit_payload).toBeUndefined();
+
+    const repaired2 = await providers.generator.repairDraft({
+      composition: physicsComp,
+      previousDraft: physicsDraft,
+      failureStage: 'stage4_solution_consistency',
+      feedback: 'Fix derivation',
+      attempt: 1,
+    });
+    expect(repaired2.data.updatedVerificationSpec).toBeUndefined();
+
+    await expect(
+      providers.generator.repairDraft({
+        composition: physicsComp,
+        previousDraft: physicsDraft,
+        failureStage: 'stage2_sympy_sandbox',
+        feedback: 'Partial diff',
+        attempt: 1,
+      }),
+    ).rejects.toBeInstanceOf(PermanentLlmError);
+
+    const choiceComp = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'single_choice',
+    });
+    await expect(
+      providers.generator.generateVerificationModel({ composition: choiceComp }),
+    ).rejects.toBeInstanceOf(PermanentLlmError);
+
+    const matchComp = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'match_list',
+    });
+    const matchRes = await providers.generator.generateVerificationModel({
+      composition: matchComp,
+    });
+    expect(matchRes.data.question_type).toBe('match_list');
+    expect(matchRes.data.diagram_primitives).toBeUndefined();
   });
 
   it('parses canary and inorganic backfill CLI options cleanly', () => {
