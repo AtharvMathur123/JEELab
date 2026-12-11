@@ -1,0 +1,29 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Test & Tooling Caches
+.vitest/
+*.tsbuildinfo
+
+# Supabase Local Runtime
+supabase/.branches/
+supabase/.temp/
+
+# Python / Sandboxes
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS / Editor
+.DS_Store
+*.log
