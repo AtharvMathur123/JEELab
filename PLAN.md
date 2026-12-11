@@ -128,7 +128,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/schema.test.ts -t "student answers and flags"
     ```
 
-- [ ] **Task 1.5: Set up `pgvector` HNSW indexes and similarity RPC functions**
+- [x] **Task 1.5: Set up `pgvector` HNSW indexes and similarity RPC functions**
   - Create `supabase/migrations/0005_pgvector_indexes_and_rpcs.sql`:
     - Create HNSW indexes (`USING hnsw (embedding vector_cosine_ops)`) on `questions`, `pyq_archive`, and `inorganic_knowledge_base`.
     - Create SQL RPC functions:
@@ -141,7 +141,7 @@ JEELabv2/
     supabase db reset && npx vitest run supabase/tests/pgvector.test.ts
     ```
 
-- [ ] **Task 1.6: Implement DB-enforced state-machine and auto-quarantine triggers**
+- [x] **Task 1.6: Implement DB-enforced state-machine and auto-quarantine triggers**
   - Create `supabase/migrations/0006_state_machine_and_quarantine_triggers.sql`:
     - `enforce_question_state_machine()` (`BEFORE INSERT OR UPDATE` on `questions`):
       - Blocks illegal status jumps (only allows `draft → repairing|auto_validated|retired`, `repairing → repairing|auto_validated|retired`, `auto_validated → published|retired`, `published → quarantined|retired`, `quarantined → fixed|published|retired`, `fixed → auto_validated|published|retired`).
