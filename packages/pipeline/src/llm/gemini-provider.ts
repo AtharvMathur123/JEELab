@@ -221,6 +221,110 @@ function mapGeminiError(error: unknown, role: LlmRole, model: string): never {
   throw new PermanentLlmError(message, status, error);
 }
 
+const LATEX_T_COMMAND_SUFFIX =
+  /^(?:ext(?![a-z])|heta(?![a-z])|au(?![a-z])|imes(?![a-z])|an(?![a-z])|anh(?![a-z])|riangle(?![a-z])|ilde(?![a-z])|herefore(?![a-z])|op(?![a-z])|o(?![a-z]))/;
+const LATEX_N_COMMAND_SUFFIX =
+  /^(?:eq(?![a-z])|u(?![a-z])|abla(?![a-z])|otin(?![a-z])|eg(?![a-z])|mid(?![a-z])|atural(?![a-z]))/;
+
+/**
+ * Repairs unescaped LaTeX backslashes (e.g. `\sqrt`, `\frac`, `\theta`, `\right`,
+ * `\underline`, `\neq`) and raw control characters inside JSON string literals
+ * when `JSON.parse` fails on structured LLM output.
+ */
+export function repairInvalidJsonEscapes(rawJson: string): string {
+  let out = '';
+  let inString = false;
+  let i = 0;
+
+  while (i < rawJson.length) {
+    const ch = rawJson[i]!;
+    if (!inString) {
+      out += ch;
+      if (ch === '"') {
+        inString = true;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = rawJson[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        i += 1;
+        continue;
+      }
+
+      if (next === '"' || next === '\\' || next === '/') {
+        out += `\\${next}`;
+        i += 2;
+        continue;
+      }
+
+      if (next === 'u') {
+        const hexSlice = rawJson.slice(i + 2, i + 6);
+        out += /^[0-9a-fA-F]{4}$/.test(hexSlice) ? '\\u' : '\\\\u';
+        i += 2;
+        continue;
+      }
+
+      if (next === 'b' || next === 'f' || next === 'r') {
+        const after = rawJson[i + 2];
+        out += after !== undefined && /[A-Za-z]/.test(after) ? `\\\\${next}` : `\\${next}`;
+        i += 2;
+        continue;
+      }
+
+      if (next === 't') {
+        out += LATEX_T_COMMAND_SUFFIX.test(rawJson.slice(i + 2)) ? '\\\\t' : '\\t';
+        i += 2;
+        continue;
+      }
+
+      if (next === 'n') {
+        out += LATEX_N_COMMAND_SUFFIX.test(rawJson.slice(i + 2)) ? '\\\\n' : '\\n';
+        i += 2;
+        continue;
+      }
+
+      out += `\\\\${next}`;
+      i += 2;
+      continue;
+    }
+
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) {
+      if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch === '\b') {
+        out += '\\b';
+      } else if (ch === '\f') {
+        out += '\\f';
+      } else {
+        out += `\\u${code.toString(16).padStart(4, '0')}`;
+      }
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 function parseJsonResponse<T>(rawText: string | undefined, schema: z.ZodType<T>, role: LlmRole): T {
   const trimmed = rawText?.trim() ?? '';
   if (trimmed.length === 0) {
@@ -236,11 +340,16 @@ function parseJsonResponse<T>(rawText: string | undefined, schema: z.ZodType<T>,
   try {
     parsedRaw = JSON.parse(cleanJson);
   } catch (err) {
-    throw new PermanentLlmError(
-      `Gemini ${role} returned invalid JSON: ${(err as Error).message}`,
-      undefined,
-      err,
-    );
+    const repairedJson = repairInvalidJsonEscapes(cleanJson);
+    try {
+      parsedRaw = JSON.parse(repairedJson);
+    } catch {
+      throw new PermanentLlmError(
+        `Gemini ${role} returned invalid JSON: ${(err as Error).message}`,
+        undefined,
+        err,
+      );
+    }
   }
 
   const validated = schema.safeParse(parsedRaw);
@@ -352,6 +461,8 @@ const QUESTION_DRAFT_CONTRACT = [
   'Rules:',
   '- solution_steps must have strictly increasing integer step_number values starting at 1.',
   '- Keep subject, sub_branch, chapter, verification_route, question_type, atomic_concepts, apparatus_or_object, blueprint_id, and declared_constants exact.',
+  '- JSON Escaping: Escape EVERY LaTeX backslash inside JSON string values as \\\\ (e.g. \\\\frac, \\\\theta, \\\\sqrt, \\\\text, \\\\left, \\\\right). Never emit single-backslash JSON escapes such as \\s, \\d, \\l, \\p, or non-hex \\u.',
+  '- LaTeX Hygiene: Keep all delimiters balanced across statement, solution, solution_steps, and options. NEVER nest single $ inside $$...$$ display math blocks, NEVER nest \\(...\\) inside $...$, and NEVER leave \\left without a matching \\right (use \\right. when an invisible right delimiter is needed) inside the same math block.',
 ].join('\n');
 
 const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
@@ -365,6 +476,8 @@ const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
   '- If updatedVerificationSpec is present, it MUST be the COMPLETE VerificationModelSpec object with ALL required fields (verification_route, question_type, sub_branch, chapter, verification_script, declared_constants, numerical_tolerance, expected_sanity_checks, correct_answer_preview, modeling_notes, plus non-null options_preview for non-numerical sympy questions) — NEVER a partial diff.',
   '- Omit unused optional fields (such as updatedVerificationSpec, diagram_primitives, rdkit_payload) rather than setting them to null.',
   '- For any non-numerical sympy updatedVerificationSpec, always include non-null options_preview (e.g. single_choice: {"A": "2*g*h", "B": "g*h", "C": "g*h/2", "D": "4*g*h"}; match_list: {"A": "(1, 2, 3, 4)", "B": "(2, 1, 4, 3)", "C": "(3, 4, 1, 2)", "D": "(4, 3, 2, 1)"}) matching RESULT["options"].',
+  '- LaTeX & JSON Hygiene (especially on stage4_structural failures): Escape every LaTeX backslash in JSON as \\\\, NEVER place single $ inside $$...$$ display blocks, and ensure every \\left has a matching \\right (or \\right.) inside the same math block.',
+  '- Similarity Repair Rule (when failureStage is "stage4_similarity"): Light paraphrasing or tweaking numbers/labels is FORBIDDEN. You MUST replace the physical/chemical/mathematical scenario, apparatus, chemical species/reagents, or setup (for match_list, replace the majority of List-I and List-II items with distinct scenarios) and include a complete updatedVerificationSpec for sympy/rdkit routes.',
   '',
   'QuestionDraft schema for "draft":',
   QUESTION_DRAFT_CONTRACT,
@@ -576,7 +689,7 @@ export function createGeminiProviders(
         role: 'generator',
         stage: 'stage2_prose_wrap',
         systemInstruction: [
-          'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly. Preserve numerical_tolerance, declared_constants, verification_script, and copy input.diagramSvg verbatim into diagram_source (or null). Set distractors_verified=true.',
+          'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with balanced LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly. Preserve numerical_tolerance, declared_constants, verification_script, and copy input.diagramSvg verbatim into diagram_source (or null). Set distractors_verified=true. Escape all LaTeX backslashes as \\\\ in JSON strings, never nest $ inside $$...$$, and always pair every \\left with \\right (or \\right.).',
           '',
           QUESTION_DRAFT_CONTRACT,
         ].join('\n'),
@@ -612,7 +725,7 @@ export function createGeminiProviders(
         role: 'repair',
         stage: `stage4_repair_attempt_${input.attempt}`,
         systemInstruction: [
-          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance.',
+          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, structural LaTeX errors, similarity failure, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance. When repairing stage4_structural LaTeX errors, never nest single $ inside $$...$$ and always pair every \\left with \\right (or \\right.). When repairing stage4_similarity failures, replace the underlying physical/chemical scenario with a genuinely distinct setup instead of light paraphrasing. Always escape every backslash as \\\\ in JSON strings.',
           '',
           REPAIR_DRAFT_PAYLOAD_CONTRACT,
         ].join('\n'),

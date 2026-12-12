@@ -14,10 +14,12 @@ import {
   IdeationCompositionSchema,
   JEE_MARKING_RULES,
   PYQ_SIMILARITY_CEILING,
+  ParagraphOptionsSchema,
   PipelineJobPayloadSchema,
   PublicQuestionDetailSchema,
   QuestionCostBudgetSchema,
   QuestionDraftSchema,
+  QuestionOptionItemSchema,
   QuestionRecordSchema,
   RepairAttemptLogSchema,
   SUB_BRANCH_TO_ROUTE,
@@ -530,5 +532,90 @@ describe('Ideation, validation, API DTO, and telemetry schemas', () => {
         sub_branch: 'physics',
       }).repairAttempt,
     ).toBe(0);
+  });
+
+  it('coerces null optional fields to undefined in QuestionOptionItemSchema, ParagraphOptionsSchema, MatchListOptionsSchema, and SolutionStepSchema', () => {
+    const opt = QuestionOptionItemSchema.parse({
+      key: 'A',
+      text: 'Correct option',
+      misconception: null,
+    });
+    expect(opt.misconception).toBeUndefined();
+
+    const paragraphOpts = ParagraphOptionsSchema.parse({
+      stem: 'A buffer solution is prepared with weak acid HA and NaA.',
+      sub_questions: [
+        {
+          id: 'q1',
+          prompt: 'Which statements hold?',
+          question_type: 'multi_correct',
+          options: [
+            { key: 'A', text: 'pH resists dilution', misconception: null },
+            { key: 'B', text: 'Buffer capacity peaks at pH = pKa', misconception: null },
+          ],
+          numerical_tolerance: null,
+        },
+        {
+          id: 'q2',
+          prompt: 'Find pH.',
+          question_type: 'numerical',
+          options: null,
+          numerical_tolerance: { min: 4.7, max: 4.8 },
+        },
+      ],
+    });
+    expect(paragraphOpts.sub_questions[0]!.options![0]!.misconception).toBeUndefined();
+    expect(paragraphOpts.sub_questions[0]!.numerical_tolerance).toBeUndefined();
+    expect(paragraphOpts.sub_questions[1]!.options).toBeUndefined();
+
+    const paragraphDraft = QuestionDraftSchema.parse({
+      statement: 'Read the passage below.',
+      question_type: 'paragraph',
+      options: {
+        stem: 'Gas expansion stem.',
+        sub_questions: [
+          {
+            id: 'q1',
+            prompt: 'Select true statement.',
+            question_type: 'single_choice',
+            options: [
+              { key: 'A', text: 'True statement', misconception: null },
+              { key: 'B', text: 'False statement', misconception: 'Sign error' },
+            ],
+            numerical_tolerance: null,
+          },
+        ],
+      },
+      correct_answer: { q1: 'A' },
+      numerical_tolerance: null,
+      solution: 'Step 1.',
+      solution_steps: [
+        {
+          step_number: 1,
+          title: 'Analyze',
+          explanation: 'Reason directly.',
+          latex: null,
+        },
+      ],
+      declared_constants: {},
+      verification_route: 'sympy',
+      atomic_concepts: ['First Law of Thermodynamics'],
+      verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+      verification_output: { status: 'passed' },
+      distractors_verified: true,
+      subject: 'Chemistry',
+      sub_branch: 'physical_chem',
+      chapter: 'Chemical Thermodynamics',
+    });
+    expect(paragraphDraft.solution_steps[0]!.latex).toBeUndefined();
+    expect(paragraphDraft.question_type).toBe('paragraph');
+
+    expect(() =>
+      QuestionOptionItemSchema.parse({
+        key: 'A',
+        text: 'Invalid empty misconception',
+        misconception: '',
+      }),
+    ).toThrow();
   });
 });

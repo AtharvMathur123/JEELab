@@ -21,6 +21,7 @@ import type {
   PipelineProviders,
   VerificationModelSpec,
 } from '../llm/provider.js';
+import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
 export class SympyVerificationError extends Error {
   readonly retryable = false as const;
@@ -373,7 +374,7 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     },
   );
 
-  const draft = QuestionDraftSchema.parse(proseRes.data);
+  const draft = normalizeDraftLatex(QuestionDraftSchema.parse(proseRes.data));
   if (draft.verification_route !== 'sympy') {
     throw new SympyVerificationError(
       `Wrapped draft verification_route "${draft.verification_route}" does not match "sympy"`,

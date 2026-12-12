@@ -13,6 +13,7 @@ import {
 import {
   runRdkitSandbox,
   runSympySandbox,
+  type RdkitSandboxInput,
   type SandboxExecutionOptions,
 } from '@jeelab/sandbox-orchestrator';
 import { UnrecoverableError } from 'bullmq';
@@ -37,7 +38,11 @@ import {
   type SqlQueryable,
 } from '../stage1/atomic-concept-sampler.js';
 import { verifyRagDraftFacts } from '../stage2/rag-fact-worker.js';
-import { executeRdkitModelVerificationAndWrapProse } from '../stage2/rdkit-worker.js';
+import {
+  MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+  assertRdkitSandboxResultValid,
+  executeRdkitModelVerificationAndWrapProse,
+} from '../stage2/rdkit-worker.js';
 import { executeSympyModelVerificationAndWrapProse } from '../stage2/sympy-worker.js';
 import type {
   RdkitDiagramSpec,
@@ -1378,6 +1383,70 @@ export function createPipelineJobHandlers(
                   solver_a_assumptions: null,
                   solver_b_assumptions: null,
                   details: { route: 'sympy', repaired: true },
+                });
+                await deps.questionStore.writeGateLog(subjectLog);
+                collectedLogs = mergeGateLogs(collectedLogs, [subjectLog]);
+              } else if (composition.verification_route === 'rdkit') {
+                const executeRdkit =
+                  deps.sandboxExecutors?.runRdkitSandbox ?? runRdkitSandbox;
+                const rdkitPayload = state.modelSpec?.rdkit_payload;
+                const rdkitInput: RdkitSandboxInput =
+                  rdkitPayload &&
+                  verifiedDraft.verification_script === state.modelSpec?.verification_script
+                    ? {
+                        question_type: verifiedDraft.question_type,
+                        smiles: rdkitPayload.smiles,
+                        molecules: rdkitPayload.molecules,
+                        reaction_smarts: rdkitPayload.reaction_smarts,
+                        steps: rdkitPayload.steps,
+                        options_smiles: rdkitPayload.options_smiles,
+                        correct_answer_smiles: rdkitPayload.correct_answer_smiles,
+                        render_svg: rdkitPayload.render_svg ?? true,
+                        max_recursive_iterations: MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+                        strict_cip: true,
+                      }
+                    : {
+                        script: verifiedDraft.verification_script,
+                        question_type: verifiedDraft.question_type,
+                        max_recursive_iterations: MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+                        strict_cip: true,
+                      };
+                const sbx = await executeRdkit(rdkitInput, deps.sandboxOptions);
+                if (!sbx.ok) {
+                  return {
+                    passed: false,
+                    failure: {
+                      failureStage: 'stage2_rdkit_sandbox',
+                      feedback: sbx.error,
+                      traceback: sbx.traceback || sbx.stderr,
+                    },
+                  };
+                }
+                assertRdkitSandboxResultValid(
+                  rdkitInput,
+                  sbx,
+                  MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+                );
+                const renderedSvg = sbx.diagram_svg ?? sbx.reaction_svg ?? null;
+                if (renderedSvg && !verifiedDraft.diagram_source) {
+                  verifiedDraft = {
+                    ...verifiedDraft,
+                    diagram_source: renderedSvg,
+                  };
+                }
+                const subjectLog = ValidationGateLogSchema.parse({
+                  question_id: questionId,
+                  gate_name: 'subject_verifier',
+                  passed: true,
+                  solver_a_assumptions: null,
+                  solver_b_assumptions: null,
+                  details: {
+                    route: 'rdkit',
+                    repaired: true,
+                    cip_max_recursive_iterations: sbx.cip_max_recursive_iterations,
+                    has_diagram_svg: Boolean(verifiedDraft.diagram_source),
+                    container_name: sbx.containerName,
+                  },
                 });
                 await deps.questionStore.writeGateLog(subjectLog);
                 collectedLogs = mergeGateLogs(collectedLogs, [subjectLog]);

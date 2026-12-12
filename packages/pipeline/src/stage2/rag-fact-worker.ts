@@ -12,6 +12,7 @@ import {
 } from '@jeelab/shared';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
 import type { LlmResponseMetadata, PipelineProviders } from '../llm/provider.js';
+import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
 export class RagFactCheckError extends Error {
   readonly retryable = false as const;
@@ -127,16 +128,18 @@ export async function verifyRagDraftFacts(params: {
     );
   }
 
-  const groundedDraft = QuestionDraftSchema.parse({
-    ...draft,
-    verification_output: {
-      ...draft.verification_output,
-      grounded: true,
-      grounded_chunk_ids: factCheck.grounded_chunk_ids,
-      sources: [...new Set(composition.inorganic_chunks.map((c) => c.source))],
-      fact_check_rationale: factCheck.rationale,
-    },
-  });
+  const groundedDraft = normalizeDraftLatex(
+    QuestionDraftSchema.parse({
+      ...draft,
+      verification_output: {
+        ...draft.verification_output,
+        grounded: true,
+        grounded_chunk_ids: factCheck.grounded_chunk_ids,
+        sources: [...new Set(composition.inorganic_chunks.map((c) => c.source))],
+        fact_check_rationale: factCheck.rationale,
+      },
+    }),
+  );
 
   const gateLog = ValidationGateLogSchema.parse({
     question_id: composition.questionId,

@@ -1,13 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import type { SympySandboxExecutionResult } from '@jeelab/sandbox-orchestrator';
+import type {
+  RdkitSandboxExecutionResult,
+  SympySandboxExecutionResult,
+} from '@jeelab/sandbox-orchestrator';
+import {
+  PIPELINE_QUEUE_NAMES,
+  type PipelineQueueMap,
+} from '../src/config/queues.js';
 import {
   QuestionBudgetExceededError,
   QuestionCostTracker,
 } from '../src/llm/cost-tracker.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
 import type { RepairDraftInput } from '../src/llm/provider.js';
-import type { SqlQueryable } from '../src/stage1/atomic-concept-sampler.js';
+import {
+  createInMemoryIdeationDataSource,
+  type SqlQueryable,
+} from '../src/stage1/atomic-concept-sampler.js';
 import { RdkitVerificationError } from '../src/stage2/rdkit-worker.js';
 import { SympyVerificationError } from '../src/stage2/sympy-worker.js';
 import {
@@ -20,12 +30,19 @@ import {
   assertDualSolverGatePassed,
   runDualSolverGate,
 } from '../src/stage4/dual-solver-gate.js';
+import { SimilarityGateError } from '../src/stage4/similarity-gate.js';
 import {
   createInMemoryRepairStateStore,
   createPostgresRepairStateStore,
   extractRepairFeedback,
   runRepairLoop,
 } from '../src/stage4/repair-loop.js';
+import { createInMemorySimilarityDataSource } from '../src/stage4/similarity-gate.js';
+import { createInMemoryBatchRepository } from '../src/stage5/batch-circuit-breaker.js';
+import {
+  createInMemoryPipelineQuestionStore,
+  createPipelineJobHandlers,
+} from '../src/workers/job-handlers.js';
 import {
   createMockIdeationComposition,
   createMockQuestionDraft,
@@ -599,5 +616,324 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
 
     // Sanity check extractRepairFeedback on generic error
     expect(extractRepairFeedback(new Error('Boom')).feedback).toBe('Boom');
+  });
+
+  it('instructs scenario replacement on SimilarityGateError and normalizes LaTeX delimiters in repaired drafts', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const composition = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'physical_chem',
+      question_type: 'match_list',
+    });
+    const draft = createMockQuestionDraft({
+      batch_id: batchId,
+      subject: 'Chemistry',
+      sub_branch: 'physical_chem',
+      question_type: 'match_list',
+      declared_constants: {},
+      options: {
+        list_i: [
+          { key: 'P', text: 'Item P' },
+          { key: 'Q', text: 'Item Q' },
+        ],
+        list_ii: [
+          { key: '1', text: 'Outcome 1' },
+          { key: '2', text: 'Outcome 2' },
+        ],
+        choices: [
+          { key: 'A', text: 'P -> 1, Q -> 2' },
+          { key: 'B', text: 'P -> 2, Q -> 1' },
+        ],
+      },
+      correct_answer: 'A',
+    });
+
+    const similarityErr = new SimilarityGateError(
+      'PYQ similarity 0.8110 exceeds hard ceiling 0.78',
+      {
+        embedding_model: 'gemini-embedding-001',
+        dimensions: 1536,
+        pyq_similarity_score: 0.811,
+        duplicate_similarity_score: 0.2,
+        nearest_published_question_id: null,
+        passed: false,
+        rejection_reason: 'PYQ similarity 0.8110 exceeds hard ceiling 0.78',
+        embedding: new Array<number>(1536).fill(0),
+        gateLog: {
+          question_id: questionId,
+          gate_name: 'pyq_similarity',
+          passed: false,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        duplicateGateLog: {
+          question_id: questionId,
+          gate_name: 'duplicate_similarity',
+          passed: true,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        llmMeta: {
+          model: 'gemini-embedding-001',
+          role: 'embedder',
+          stage: 'stage4_similarity_embedding',
+          latencyMs: 5,
+          usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+          estimatedCostUsd: 0,
+        },
+      },
+    );
+
+    const feedback = extractRepairFeedback(similarityErr);
+    expect(feedback.failureStage).toBe('stage4_similarity');
+    expect(feedback.feedback).toContain('Do NOT lightly paraphrase');
+    expect(feedback.feedback).toContain('Replace the underlying physical/chemical/mathematical scenario');
+    expect(feedback.feedback).toContain('updatedVerificationSpec');
+
+    const receivedRepairInputs: RepairDraftInput[] = [];
+    const providers = createMockProviders({
+      repairDraft: (input) => {
+        receivedRepairInputs.push(input);
+        return {
+          draft: {
+            ...input.previousDraft,
+            solution: 'Compute $$\\Delta U = \\left( n C_V \\Delta T$$ for $n = 1$ mol.',
+          },
+          repairSummary: 'Switched scenario and fixed solution.',
+        };
+      },
+    });
+
+    const repairRes = await runRepairLoop({
+      questionId,
+      batchId,
+      composition,
+      initialDraft: draft,
+      initialFailure: similarityErr,
+      providers,
+      costTracker: new QuestionCostTracker({ questionId }),
+      verifyCandidate: async ({ draft: repaired }) => {
+        // Repaired draft already has normalized LaTeX delimiters before verification
+        expect(repaired.solution).toBe(
+          'Compute $$\\Delta U = \\left( n C_V \\Delta T\\right.$$ for $n = 1$ mol.',
+        );
+        return { passed: true };
+      },
+    });
+
+    expect(repairRes.repaired).toBe(true);
+    expect(receivedRepairInputs[0]!.feedback).toContain('Do NOT lightly paraphrase');
+    expect(repairRes.finalDraft.solution).toBe(
+      'Compute $$\\Delta U = \\left( n C_V \\Delta T\\right.$$ for $n = 1$ mol.',
+    );
+  });
+
+  it('verifies RDKit fallback inside repair handler when !hasSubjectGateLog and updatedVerificationSpec is omitted', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const composition = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'organic_chem',
+      question_type: 'multi_correct',
+    });
+    const initialDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      subject: 'Chemistry',
+      sub_branch: 'organic_chem',
+      chapter: composition.chapter,
+      question_type: 'multi_correct',
+      verification_route: 'rdkit',
+      statement:
+        'When $(3R)$-3-bromo-2,2-dimethylbutane is treated with $\\text{NaOEt}$ in $\\text{EtOH}$ (E2) or $\\text{H}_2\\text{O}$ (SN1/E1), which statements hold?',
+      declared_constants: {},
+      options: [
+        { key: 'A', text: 'E2 elimination yields 3,3-dimethylbut-1-ene' },
+        { key: 'B', text: 'SN1 solvolysis undergoes 1,2-methyl shift' },
+        { key: 'C', text: 'Direct SN2 dominates at $25^\\circ\\text{C}$', misconception: 'Neopentyl-like steric hindrance' },
+      ],
+      correct_answer: ['A', 'B'],
+      solution: 'Both E2 Hofmann-like elimination and SN1 carbocation rearrangement occur.',
+      verification_script: 'from rdkit import Chem\nraise ValueError("broken initial script")',
+      verification_output: { status: 'failed' },
+      distractors_verified: true,
+    });
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.5,
+    });
+
+    const questionStore = createInMemoryPipelineQuestionStore();
+    const enqueuedPublishJobs: Array<{ name: string; data: unknown }> = [];
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async (name: string, data: unknown) => {
+            if (stage === 'publish') {
+              enqueuedPublishJobs.push({ name, data });
+            }
+            return { id: `${stage}-${randomUUID()}` };
+          }),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const rdkitCalls: unknown[] = [];
+    const runRdkitMock = vi.fn(
+      async (input): Promise<RdkitSandboxExecutionResult> => {
+        rdkitCalls.push(input);
+        if (rdkitCalls.length === 1) {
+          return {
+            ok: false,
+            status: 'error',
+            error_type: 'InvalidSmilesError',
+            error: 'Explicit valence error on attempt 1',
+            traceback: 'InvalidSmilesError: bad valence',
+            stdout: '',
+            stderr: '',
+            duration_ms: 5,
+            containerName: 'jeelab-rdkit-mock-1',
+            image: 'jeelab-rdkit-sandbox',
+            exitCode: 1,
+            timedOut: false,
+            oomKilled: false,
+            orchestratorDurationMs: 10,
+          };
+        }
+        return {
+          ok: true,
+          status: 'passed',
+          question_type: 'multi_correct',
+          stdout: 'ok',
+          stderr: '',
+          duration_ms: 5,
+          diagram_svg: undefined,
+          reaction_svg: undefined,
+          cip_max_recursive_iterations: 100,
+          distractors_verified: true,
+          containerName: 'jeelab-rdkit-mock-2',
+          image: 'jeelab-rdkit-sandbox',
+          exitCode: 0,
+          timedOut: false,
+          oomKilled: false,
+          orchestratorDurationMs: 12,
+        };
+      },
+    );
+
+    const providers = createMockProviders({
+      repairDraft: (input) => ({
+        draft: {
+          ...input.previousDraft,
+          verification_script:
+            input.attempt === 1
+              ? 'from rdkit import Chem\n# bad SMILES on attempt 1'
+              : 'from rdkit import Chem\nRESULT = {"correct_answer": ["A", "B"]}',
+          verification_output: { correct_answer: ['A', 'B'] },
+        },
+        // Intentionally omitted so job-handlers exercises `!hasSubjectGateLog` RDKit branch
+        updatedVerificationSpec: undefined,
+        repairSummary: `Repaired RDKit script attempt ${input.attempt}.`,
+      }),
+      solveBlindA: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_a',
+          model: 'gemini-2.5-pro',
+          python_script: null,
+          final_answer: ['A', 'B'],
+        }),
+      solveBlindB: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_b',
+          model: 'gemini-2.5-flash',
+          python_script: null,
+          final_answer: ['A', 'B'],
+        }),
+    });
+
+    const publishedResults: string[] = [];
+    const handlers = createPipelineJobHandlers({
+      queues,
+      providers,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: composition.selected_concepts,
+        blueprints: [composition.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [],
+        publishedQuestions: [],
+      }),
+      batchRepository: batchRepo,
+      questionStore,
+      sandboxExecutors: {
+        runSympySandbox: createMockPassingSympyRepl(),
+        runRdkitSandbox: runRdkitMock,
+      },
+      onQuestionPublished: (res) => publishedResults.push(res.questionId),
+    });
+
+    const repairResult = await handlers.repair!({
+      data: {
+        batchId,
+        questionId,
+        stage: 'repair',
+        sub_branch: 'organic_chem',
+        question_type: 'multi_correct',
+        chapter: composition.chapter,
+        repairAttempt: 1,
+        data: {
+          composition,
+          draft: initialDraft,
+          gateLogs: [],
+          repairFeedback: {
+            failureStage: 'stage2_rdkit_sandbox',
+            feedback: 'Initial RDKit script failed',
+          },
+          currentStatus: 'draft',
+        },
+      },
+    } as unknown as Parameters<NonNullable<typeof handlers.repair>>[0]);
+
+    expect(repairResult).toEqual({
+      stage: 'repair',
+      repaired: true,
+      attemptsUsed: 2,
+    });
+    expect(rdkitCalls).toHaveLength(2);
+    expect(enqueuedPublishJobs).toHaveLength(1);
+
+    const subjectLogs = questionStore
+      .getGateLogs(questionId)
+      .filter((l) => l.gate_name === 'subject_verifier');
+    expect(subjectLogs).toHaveLength(1);
+    expect(subjectLogs[0]!.passed).toBe(true);
+    expect(subjectLogs[0]!.details).toMatchObject({ route: 'rdkit', repaired: true });
+
+    const publishPayload = enqueuedPublishJobs[0]!.data as Parameters<
+      NonNullable<typeof handlers.publish>
+    >[0]['data'];
+    const publishResult = await handlers.publish!({
+      data: publishPayload,
+    } as unknown as Parameters<NonNullable<typeof handlers.publish>>[0]);
+
+    expect(publishResult).toMatchObject({
+      questionId,
+      status: 'published',
+    });
+    expect(publishedResults).toEqual([questionId]);
+    expect(questionStore.getPublishedQuestion(questionId)?.status).toBe('published');
   });
 });

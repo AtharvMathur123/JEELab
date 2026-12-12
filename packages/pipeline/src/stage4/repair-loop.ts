@@ -33,7 +33,10 @@ import {
 } from './dual-solver-gate.js';
 import { SimilarityGateError } from './similarity-gate.js';
 import { SolutionConsistencyGateError } from './solution-consistency-gate.js';
-import { StructuralValidationError } from './structural-validator.js';
+import {
+  StructuralValidationError,
+  normalizeDraftLatex,
+} from './structural-validator.js';
 import { SyllabusQualityGateError } from './syllabus-quality-gate.js';
 
 export interface RepairFeedback {
@@ -291,9 +294,11 @@ export function extractRepairFeedback(errorOrFailure: unknown): RepairFeedback {
   }
 
   if (errorOrFailure instanceof SimilarityGateError) {
+    const guidance =
+      'Semantic similarity is too close to an existing PYQ or published question. Do NOT lightly paraphrase or tweak numbers/labels in the existing draft. Replace the underlying physical/chemical/mathematical scenario, apparatus, species/reagents, or sub-problem setups with a genuinely different composition (for match_list, replace the majority of List-I and List-II items with distinct scenarios), and supply a complete updatedVerificationSpec for sympy/rdkit routes so the new scenario is freshly verified.';
     return {
       failureStage: 'stage4_similarity',
-      feedback: errorOrFailure.message,
+      feedback: `${errorOrFailure.message}. ${guidance}`,
       traceback: errorOrFailure.result.rejection_reason ?? null,
       solverLogs: {
         pyq_similarity_score: errorOrFailure.result.pyq_similarity_score,
@@ -755,7 +760,7 @@ export async function runRepairLoop(
       );
 
       attemptsCompleted = attempt;
-      currentDraft = QuestionDraftSchema.parse(repairRes.data.draft);
+      currentDraft = normalizeDraftLatex(QuestionDraftSchema.parse(repairRes.data.draft));
       latestSpec = repairRes.data.updatedVerificationSpec ?? latestSpec;
       repairSummary = repairRes.data.repairSummary;
     } catch (err) {

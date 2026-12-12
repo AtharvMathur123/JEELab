@@ -17,11 +17,14 @@ import {
   createInMemorySimilarityDataSource,
   createPostgresSimilarityDataSource,
   runSimilarityGate,
+  stripJeeStructuralBoilerplate,
 } from '../src/stage4/similarity-gate.js';
 import {
   StructuralValidationError,
   assertStructuralValidationPassed,
   checkBalancedLatex,
+  normalizeDraftLatex,
+  normalizeLatexDelimiters,
   validateQuestionStructure,
 } from '../src/stage4/structural-validator.js';
 import { createMockQuestionDraft } from './helpers/mock-factories.js';
@@ -174,6 +177,66 @@ describe('Task 3.7 (structural): Stage 4 Structural Validator', () => {
     });
     const paraRes = await validateQuestionStructure({ draft: paragraphDraft });
     expect(paraRes.passed).toBe(true);
+  });
+
+  it('normalizes stray single $ inside $$...$$ and trivial unclosed \\left delimiters without masking genuine imbalance', async () => {
+    // 1. Strips stray single '$' inside closed '$$...$$' while preserving adjacent '$x$$y$', '$$a$$$b$', and escaped '\\$5'
+    const withStrayDollars =
+      'Evaluate $$\\tau = R C \\text{ for } $t > 0$$$; cost is \\$5; adjacent $a$$b$ and $$x$$$y$ stay intact.';
+    const cleanedDollars = normalizeLatexDelimiters(withStrayDollars);
+    expect(cleanedDollars).toBe(
+      'Evaluate $$\\tau = R C \\text{ for } t > 0$$; cost is \\$5; adjacent $a$$b$ and $$x$$$y$ stay intact.',
+    );
+    expect(checkBalancedLatex(cleanedDollars).balanced).toBe(true);
+
+    // 2. Upgrades matching plain ')' / ']' to '\\right)' / '\\right]' when '\\right' was omitted
+    const plainClose = normalizeLatexDelimiters('$$\\left( \\frac{a}{b} ) + \\left[ x ]$$');
+    expect(plainClose).toBe('$$\\left( \\frac{a}{b} \\right) + \\left[ x \\right]$$');
+    expect(checkBalancedLatex(plainClose).balanced).toBe(true);
+
+    // 3. Closes unclosed '\\left' before '$$' so later inline '$...$' blocks do not cascade
+    const unclosedLeftInDisplay =
+      'First $$V(t) = \\left( 1 - e^{-t/\\tau}$$ then $V(0) = 0$ and $V(\\infty) = V_0$.';
+    const fixedCascade = normalizeLatexDelimiters(unclosedLeftInDisplay);
+    expect(fixedCascade).toBe(
+      'First $$V(t) = \\left( 1 - e^{-t/\\tau}\\right.$$ then $V(0) = 0$ and $V(\\infty) = V_0$.',
+    );
+    expect(checkBalancedLatex(fixedCascade).balanced).toBe(true);
+    // Strictly idempotent
+    expect(normalizeLatexDelimiters(fixedCascade)).toBe(fixedCascade);
+
+    // 4. Standalone solution_steps[i].latex with unclosed \\left at EOF
+    expect(checkBalancedLatex(normalizeLatexDelimiters('\\left( \\frac{1}{2} + x')).balanced).toBe(
+      true,
+    );
+
+    // 5. Genuine unclosed '$$' or '{' must still fail validateQuestionStructure
+    const unclosedDisplayDraft = createMockQuestionDraft({
+      solution: 'Unclosed $$x = 1$',
+    });
+    const unclosedRes = await validateQuestionStructure({ draft: unclosedDisplayDraft });
+    expect(unclosedRes.passed).toBe(false);
+    expect(unclosedRes.latex_balanced).toBe(false);
+
+    // 6. Trivial stray '$' inside '$$' and unclosed '\\left' pass validateQuestionStructure & normalizeDraftLatex
+    const fixableDraft = createMockQuestionDraft({
+      solution: unclosedLeftInDisplay,
+      solution_steps: [
+        {
+          step_number: 1,
+          title: 'Compute voltage',
+          explanation: 'Display $$\\text{at } $t=0$, V=0$$.',
+          latex: 'V(0) = \\left( \\frac{Q}{C}',
+        },
+      ],
+    });
+    const normalizedDraft = normalizeDraftLatex(fixableDraft);
+    expect(normalizedDraft.solution).toBe(fixedCascade);
+    expect(normalizedDraft.solution_steps[0]!.explanation).toBe('Display $$\\text{at } t=0, V=0$$.');
+    expect(normalizedDraft.solution_steps[0]!.latex).toBe('V(0) = \\left( \\frac{Q}{C}\\right.');
+    const fixedRes = await validateQuestionStructure({ draft: fixableDraft });
+    expect(fixedRes.passed).toBe(true);
+    expect(fixedRes.latex_balanced).toBe(true);
   });
 });
 
@@ -369,5 +432,52 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
     expect(sqlLog).toHaveLength(2);
     expect(sqlLog[0]!.sql).toContain('public.max_pyq_similarity($1::public.vector(1536))');
     expect(sqlLog[1]!.sql).toContain('public.match_similar_questions($1::public.vector(1536), $2)');
+  });
+
+  it('strips generic JEE structural boilerplate and option label grids from match_list embedding text', () => {
+    const stripped = stripJeeStructuralBoilerplate(
+      'Match the thermodynamic processes in **List-I** with their outcomes in **List-II**.\n\nChoose the correct match from the options given below.\n(A) P->1, Q->2, R->3, S->4\n(Assume ideal gas behavior with $C_{V,m} = \\frac{3}{2}R$.)',
+    );
+    expect(stripped).not.toMatch(/Match .*List-I/i);
+    expect(stripped).not.toMatch(/Choose the correct match/i);
+    expect(stripped).not.toContain('P->1');
+    expect(stripped).toContain('Assume ideal gas behavior');
+
+    const matchDraft = createMockQuestionDraft({
+      subject: 'Chemistry',
+      sub_branch: 'physical_chem',
+      chapter: 'Chemical Thermodynamics',
+      question_type: 'match_list',
+      statement:
+        'Match the entries in **List-I** with the relations in **List-II**.\n\nChoose the correct option from the codes given below. Codes: (A) P $\\rightarrow$ 1, Q $\\rightarrow$ 2, R $\\rightarrow$ 3, S $\\rightarrow$ 4.',
+      atomic_concepts: ['First Law of Thermodynamics', 'Bomb Calorimeter'],
+      declared_constants: {},
+      options: {
+        list_i: [
+          { key: 'P', text: 'Adiabatic free expansion of an ideal gas' },
+          { key: 'Q', text: 'Combustion in a rigid insulated bomb calorimeter' },
+        ],
+        list_ii: [
+          { key: '1', text: '$\\Delta U = 0$, $q = 0$, $w = 0$' },
+          { key: '2', text: '$\\Delta U = 0$, $\\Delta S_{\\text{total}} > 0$' },
+        ],
+        choices: [
+          { key: 'A', text: 'P -> 1, Q -> 2' },
+          { key: 'B', text: 'P -> 2, Q -> 1' },
+        ],
+      },
+      correct_answer: 'A',
+    });
+
+    const embText = buildQuestionEmbeddingText(matchDraft);
+    expect(embText).not.toContain('Type: match_list');
+    expect(embText).not.toMatch(/Match the entries/i);
+    expect(embText).not.toMatch(/Choose the correct option/i);
+    expect(embText).not.toContain('List I:');
+    expect(embText).not.toContain('List II:');
+    expect(embText).not.toContain('P -> 1');
+    expect(embText).toContain('Adiabatic free expansion of an ideal gas');
+    expect(embText).toContain('Combustion in a rigid insulated bomb calorimeter');
+    expect(embText).toContain('$\\Delta U = 0$, $\\Delta S_{\\text{total}} > 0$');
   });
 });

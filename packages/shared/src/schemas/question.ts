@@ -33,10 +33,17 @@ export const NumericalToleranceSchema = z
   });
 export type NumericalTolerance = z.infer<typeof NumericalToleranceSchema>;
 
+function nullToUndefined(value: unknown): unknown {
+  return value === null ? undefined : value;
+}
+
 export const QuestionOptionItemSchema = z.object({
   key: z.string().trim().min(1),
   text: z.string().trim().min(1),
-  misconception: z.string().trim().min(1).optional(),
+  misconception: z.preprocess(
+    nullToUndefined,
+    z.string().trim().min(1).optional(),
+  ),
 });
 export type QuestionOptionItem = z.infer<typeof QuestionOptionItemSchema>;
 
@@ -49,7 +56,10 @@ export type MatchListItem = z.infer<typeof MatchListItemSchema>;
 export const MatchListOptionsSchema = z.object({
   list_i: z.array(MatchListItemSchema).min(2),
   list_ii: z.array(MatchListItemSchema).min(2),
-  choices: z.array(QuestionOptionItemSchema).min(2).optional(),
+  choices: z.preprocess(
+    nullToUndefined,
+    z.array(QuestionOptionItemSchema).min(2).optional(),
+  ),
 });
 export type MatchListOptions = z.infer<typeof MatchListOptionsSchema>;
 
@@ -57,8 +67,14 @@ export const ParagraphSubQuestionSchema = z.object({
   id: z.string().trim().min(1),
   prompt: z.string().trim().min(1),
   question_type: z.enum(['single_choice', 'multi_correct', 'numerical']),
-  options: z.array(QuestionOptionItemSchema).min(2).optional(),
-  numerical_tolerance: NumericalToleranceSchema.optional(),
+  options: z.preprocess(
+    nullToUndefined,
+    z.array(QuestionOptionItemSchema).min(2).optional(),
+  ),
+  numerical_tolerance: z.preprocess(
+    nullToUndefined,
+    NumericalToleranceSchema.optional(),
+  ),
 });
 export type ParagraphSubQuestion = z.infer<typeof ParagraphSubQuestionSchema>;
 
@@ -103,7 +119,7 @@ export const SolutionStepSchema = z.object({
   step_number: z.number().int().positive(),
   title: z.string().trim().min(1),
   explanation: z.string().trim().min(1),
-  latex: z.string().trim().min(1).optional(),
+  latex: z.preprocess(nullToUndefined, z.string().trim().min(1).optional()),
 });
 export type SolutionStep = z.infer<typeof SolutionStepSchema>;
 

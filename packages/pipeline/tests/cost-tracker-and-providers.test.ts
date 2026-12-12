@@ -34,6 +34,7 @@ import {
   createGeminiProviders,
   createMockProviders,
   loadPipelineEnv,
+  repairInvalidJsonEscapes,
   requireGeminiApiKey,
   requireVertexConfig,
   supportsCustomTemperature,
@@ -853,12 +854,16 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(instructions[0]).toContain('Example match_list');
     expect(instructions[1]).toContain('"solution_steps"');
     expect(instructions[1]).toContain('"distractors_verified"');
+    expect(instructions[1]).toContain('JSON Escaping');
+    expect(instructions[1]).toContain('LaTeX Hygiene');
     expect(instructions[2]).toContain('"verification_route"');
     expect(instructions[2]).toContain('"atomic_concepts"');
     expect(instructions[3]).toContain('"updatedVerificationSpec"');
     expect(instructions[3]).toContain('"repairSummary"');
     expect(instructions[3]).toContain('COMPLETE VerificationModelSpec');
     expect(instructions[3]).toContain('Omit unused optional fields');
+    expect(instructions[3]).toContain('Similarity Repair Rule');
+    expect(instructions[3]).toContain('never nest single $ inside $$...$$');
     expect(instructions[4]).toContain('"solver_id": "solver_a"');
     expect(instructions[4]).toContain('"reasoning_before_code"');
     expect(instructions[4]).toContain('"ambiguity_notes"');
@@ -1070,5 +1075,104 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
       limit: 10,
       help: false,
     });
+  });
+
+  it('repairs unescaped LaTeX backslashes in Gemini JSON responses while rejecting genuinely malformed JSON', async () => {
+    const rawWithBrokenEscapes =
+      '{"text": "Compute \\sqrt{x} + \\Delta + \\frac{1}{2} + \\theta + \\left( a \\right) + \\underline{b} + \\neq 0\\nNext line"}';
+    const repaired = repairInvalidJsonEscapes(rawWithBrokenEscapes);
+    expect(JSON.parse(repaired)).toEqual({
+      text: 'Compute \\sqrt{x} + \\Delta + \\frac{1}{2} + \\theta + \\left( a \\right) + \\underline{b} + \\neq 0\nNext line',
+    });
+
+    // Does not double-escape already valid JSON backslashes
+    const alreadyValid = '{"text": "\\\\frac{1}{2} + \\sqrt{x}"}';
+    expect(JSON.parse(repairInvalidJsonEscapes(alreadyValid))).toEqual({
+      text: '\\frac{1}{2} + \\sqrt{x}',
+    });
+
+    const comp = createMockIdeationComposition({
+      sub_branch: 'organic_chem',
+      question_type: 'single_choice',
+    });
+    const baseDraft = createMockQuestionDraft({
+      batch_id: comp.batchId,
+      sub_branch: 'organic_chem',
+      subject: 'Chemistry',
+      chapter: comp.chapter,
+      question_type: 'single_choice',
+      verification_route: 'rdkit',
+      statement: 'Placeholder',
+      solution: 'Placeholder',
+      declared_constants: {},
+    });
+
+    // Inject raw unescaped LaTeX backslashes directly into raw JSON text returned by Gemini
+    const validJsonText = JSON.stringify(baseDraft);
+    const brokenJsonText = validJsonText
+      .replace('"Placeholder"', '"Identify \\\\sigma-bond cleavage of \\sigma* and \\Delta H + \\underline{R} + \\theta"')
+      .replace('"Placeholder"', '"Line1\\nUse \\sqrt{2} and \\frac{1}{2} with \\left( A \\right)."')
+      // Intentionally unescape the first \\s, \\D, \\u, \\t, \\f, \\l, \\r sequences to simulate raw LLM bad escapes
+      .replace('\\\\sigma*', '\\sigma*')
+      .replace('\\\\Delta', '\\Delta')
+      .replace('\\\\underline', '\\underline')
+      .replace('\\\\theta', '\\theta')
+      .replace('\\\\sqrt', '\\sqrt')
+      .replace('\\\\frac', '\\frac')
+      .replace('\\\\left', '\\left')
+      .replace('\\\\right', '\\right');
+
+    expect(() => JSON.parse(brokenJsonText)).toThrow();
+
+    const generateMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        text: brokenJsonText,
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+      })
+      .mockResolvedValueOnce({
+        text: '{"draft": { invalid json without closing brace',
+        usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 10, totalTokenCount: 60 },
+      });
+
+    const providers = createGeminiProviders({
+      client: { models: { generateContent: generateMock, embedContent: vi.fn() } },
+    });
+
+    const wrapped = await providers.generator.wrapVerifiedProblemProse({
+      composition: comp,
+      modelSpec: {
+        verification_route: 'rdkit',
+        question_type: 'single_choice',
+        sub_branch: 'organic_chem',
+        chapter: comp.chapter,
+        verification_script: 'smiles = "CC"',
+        declared_constants: {},
+        numerical_tolerance: null,
+        expected_sanity_checks: [],
+        correct_answer_preview: 'A',
+        modeling_notes: 'Notes',
+      },
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+    });
+
+    expect(wrapped.data.statement).toContain('\\sigma*');
+    expect(wrapped.data.statement).toContain('\\Delta');
+    expect(wrapped.data.statement).toContain('\\underline{R}');
+    expect(wrapped.data.statement).toContain('\\theta');
+    expect(wrapped.data.solution).toContain('\\sqrt{2}');
+    expect(wrapped.data.solution).toContain('\\frac{1}{2}');
+    expect(wrapped.data.solution).toContain('\\left( A \\right)');
+
+    await expect(
+      providers.generator.repairDraft({
+        composition: comp,
+        previousDraft: baseDraft,
+        failureStage: 'stage4_structural',
+        feedback: 'Bad JSON',
+        attempt: 1,
+      }),
+    ).rejects.toBeInstanceOf(PermanentLlmError);
   });
 });

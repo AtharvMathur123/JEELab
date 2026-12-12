@@ -195,17 +195,75 @@ export function createInMemorySimilarityDataSource(
 }
 
 /**
+ * Strips generic JEE Advanced structural boilerplate (such as "Match List-I with
+ * List-II", "Choose the correct match from the options given below", standalone
+ * List/Column/Codes headers, and choice-mapping grids like `(A) P->1, Q->2`)
+ * before embedding with `gemini-embedding-001`.
+ */
+export function stripJeeStructuralBoilerplate(text: string): string {
+  let cleaned = text
+    // Unwrap markdown bold/italic around List/Column labels
+    .replace(
+      /\*{1,2}(List[\s-]*(?:I{1,2}|1|2)|Column[\s-]*(?:I{1,2}|1|2))\*{1,2}/gi,
+      '$1',
+    )
+    // Strip "Match ... List-I ... List-II ..." instruction sentences
+    .replace(
+      /[^.\n]*\bMatch\b[^.\n]*\b(?:List|Column)[\s-]*(?:I|1)\b[^.\n]*\b(?:List|Column)[\s-]*(?:II|2)\b[^.\n]*(?:\.|:|$)/gi,
+      ' ',
+    )
+    // Strip "Choose/Select the correct match/code/option from the options/codes given below" sentences
+    .replace(
+      /[^.\n]*\b(?:Choose|Select|Pick|Identify|Find|Mark)\s+the\s+correct\s+(?:match|matches|code|codes|option|options|answer|answers|combination|combinations|choice|choices)\b[^.\n]*(?:\b(?:given\s+)?below\b|\bfrom\s+the\s+(?:options|codes|choices|table)\b)[^.\n]*(?:\.|:|$)/gi,
+      ' ',
+    )
+    .replace(
+      /[^.\n]*\b(?:Choose|Select|Pick|Mark)\s+the\s+correct\s+(?:match|matches|code|codes)\b[^.\n]*(?:\.|:|$)/gi,
+      ' ',
+    )
+    // Strip arrow-based option label grids such as "(A) P->1, Q->2, R->3, S->4" or "P \rightarrow 1, Q \rightarrow 2"
+    .replace(
+      /(?:\bCodes?\s*:\s*)?(?:\([A-Da-d]\)\s*)?(?:\$)?(?:[PQRS]|I{1,3}|IV)(?:\$)?\s*(?:->|→|=>|\$?\s*\\(?:right)?arrow\s*\$?|\$?\s*\\to\s*\$?)\s*(?:\$)?[1-4p-s](?:\$)?(?:\s*[,;]\s*(?:\$)?(?:[PQRS]|I{1,3}|IV)(?:\$)?\s*(?:->|→|=>|\$?\s*\\(?:right)?arrow\s*\$?|\$?\s*\\to\s*\$?)\s*(?:\$)?[1-4p-s](?:\$)?)+/gi,
+      ' ',
+    )
+    // Strip dash-based option label grids prefixed with option letter or Codes: e.g. "(A) P-1, Q-2, R-3, S-4"
+    .replace(
+      /(?:\bCodes?\s*:\s*|\([A-Da-d]\)\s*)(?:[PQRS]|I{1,3}|IV)\s*-\s*[1-4p-s](?:\s*[,;]\s*(?:[PQRS]|I{1,3}|IV)\s*-\s*[1-4p-s])+/gi,
+      ' ',
+    )
+    // Strip standalone List-I / List-II / Column-I / Column-II / Codes headers
+    .replace(/\b(?:List|Column)[\s-]*(?:II|I|1|2)\b\s*:?/gi, ' ')
+    .replace(/\bCodes?\s*:/gi, ' ');
+
+  cleaned = cleaned
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+
+  return cleaned;
+}
+
+/**
  * Constructs canonical problem text for `gemini-embedding-001` (1536 dims)
  * similarity checks against `published` questions and `pyq_archive`.
  */
 export function buildQuestionEmbeddingText(draft: QuestionDraft): string {
+  const isMatchList = draft.question_type === 'match_list';
+  const cleanedStatement = stripJeeStructuralBoilerplate(draft.statement);
+
   const parts: string[] = [
     `Subject: ${draft.subject}`,
     `Sub-branch: ${draft.sub_branch}`,
     `Chapter: ${draft.chapter}`,
-    `Type: ${draft.question_type}`,
-    `Statement: ${draft.statement}`,
   ];
+
+  if (!isMatchList) {
+    parts.push(`Type: ${draft.question_type}`);
+    parts.push(`Statement: ${cleanedStatement || draft.statement}`);
+  } else if (cleanedStatement.length > 0) {
+    parts.push(cleanedStatement);
+  }
 
   if (draft.atomic_concepts.length > 0) {
     parts.push(`Concepts: ${draft.atomic_concepts.join('; ')}`);
@@ -213,24 +271,34 @@ export function buildQuestionEmbeddingText(draft: QuestionDraft): string {
 
   if (Array.isArray(draft.options)) {
     parts.push(
-      `Options: ${draft.options.map((opt) => `${opt.key}: ${opt.text}`).join(' | ')}`,
+      `Options: ${draft.options
+        .map((opt) => `${opt.key}: ${stripJeeStructuralBoilerplate(opt.text) || opt.text}`)
+        .join(' | ')}`,
     );
-  } else if (draft.options && draft.question_type === 'match_list') {
+  } else if (draft.options && isMatchList) {
     const parsed = MatchListOptionsSchema.safeParse(draft.options);
     if (parsed.success) {
-      parts.push(
-        `List I: ${parsed.data.list_i.map((i) => `${i.key}: ${i.text}`).join(' | ')}`,
-      );
-      parts.push(
-        `List II: ${parsed.data.list_ii.map((i) => `${i.key}: ${i.text}`).join(' | ')}`,
-      );
+      const leftItems = parsed.data.list_i
+        .map((item) => stripJeeStructuralBoilerplate(item.text))
+        .filter((text) => text.length > 0);
+      const rightItems = parsed.data.list_ii
+        .map((item) => stripJeeStructuralBoilerplate(item.text))
+        .filter((text) => text.length > 0);
+      if (leftItems.length > 0) {
+        parts.push(leftItems.join('; '));
+      }
+      if (rightItems.length > 0) {
+        parts.push(rightItems.join('; '));
+      }
     }
   } else if (draft.options && draft.question_type === 'paragraph') {
     const parsed = ParagraphOptionsSchema.safeParse(draft.options);
     if (parsed.success) {
-      parts.push(`Stem: ${parsed.data.stem}`);
+      parts.push(`Stem: ${stripJeeStructuralBoilerplate(parsed.data.stem) || parsed.data.stem}`);
       parts.push(
-        `Sub-questions: ${parsed.data.sub_questions.map((sq) => sq.prompt).join(' | ')}`,
+        `Sub-questions: ${parsed.data.sub_questions
+          .map((sq) => stripJeeStructuralBoilerplate(sq.prompt) || sq.prompt)
+          .join(' | ')}`,
       );
     }
   }

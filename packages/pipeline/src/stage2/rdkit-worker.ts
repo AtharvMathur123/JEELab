@@ -21,6 +21,7 @@ import type {
   PipelineProviders,
   VerificationModelSpec,
 } from '../llm/provider.js';
+import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
 export const MAX_RDKIT_CIP_RECURSIVE_ITERATIONS = 100 as const;
 
@@ -128,6 +129,37 @@ function buildRdkitSandboxInput(
   };
 }
 
+export function assertRdkitSandboxResultValid(
+  sandboxInput: RdkitSandboxInput,
+  rawSandboxResult: Extract<RdkitSandboxExecutionResult, { ok: true }>,
+  cipCap: number = MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+): void {
+  assertSandboxPassed(rawSandboxResult);
+
+  if (rawSandboxResult.cip_max_recursive_iterations > cipCap) {
+    throw new RdkitVerificationError(
+      `RDKit sandbox reported uncapped CIP iterations: ${rawSandboxResult.cip_max_recursive_iterations}`,
+      { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
+    );
+  }
+
+  for (const molSummary of collectMoleculeSummaries(rawSandboxResult)) {
+    if (molSummary.cip_cap_exceeded) {
+      throw new RdkitVerificationError(
+        `RDKit CIP assignment exceeded maxRecursiveIterations=${molSummary.max_recursive_iterations} on "${molSummary.canonical_smiles}"`,
+        { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
+      );
+    }
+  }
+
+  if (sandboxInput.options_smiles && rawSandboxResult.distractors_verified !== true) {
+    throw new RdkitVerificationError(
+      'RDKit sandbox did not verify canonical uniqueness of options_smiles',
+      { failureStage: 'stage2_rdkit_sandbox', errorType: 'ValidationError' },
+    );
+  }
+}
+
 /**
  * Executes RDKit sandbox verification on an already-generated `VerificationModelSpec`
  * and wraps problem prose ONLY after sanitization, reaction smarts, and capped CIP pass.
@@ -169,30 +201,7 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     );
   }
 
-  assertSandboxPassed(rawSandboxResult);
-
-  if (rawSandboxResult.cip_max_recursive_iterations > MAX_RDKIT_CIP_RECURSIVE_ITERATIONS) {
-    throw new RdkitVerificationError(
-      `RDKit sandbox reported uncapped CIP iterations: ${rawSandboxResult.cip_max_recursive_iterations}`,
-      { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
-    );
-  }
-
-  for (const molSummary of collectMoleculeSummaries(rawSandboxResult)) {
-    if (molSummary.cip_cap_exceeded) {
-      throw new RdkitVerificationError(
-        `RDKit CIP assignment exceeded maxRecursiveIterations=${molSummary.max_recursive_iterations} on "${molSummary.canonical_smiles}"`,
-        { failureStage: 'stage2_rdkit_sandbox', errorType: 'CipRecursionCapError' },
-      );
-    }
-  }
-
-  if (sandboxInput.options_smiles && rawSandboxResult.distractors_verified !== true) {
-    throw new RdkitVerificationError(
-      'RDKit sandbox did not verify canonical uniqueness of options_smiles',
-      { failureStage: 'stage2_rdkit_sandbox', errorType: 'ValidationError' },
-    );
-  }
+  assertRdkitSandboxResultValid(sandboxInput, rawSandboxResult, cipCap);
 
   const renderedSvg = rawSandboxResult.diagram_svg ?? rawSandboxResult.reaction_svg ?? null;
 
@@ -212,10 +221,12 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     },
   );
 
-  const draft = QuestionDraftSchema.parse({
-    ...proseRes.data,
-    diagram_source: proseRes.data.diagram_source ?? renderedSvg,
-  });
+  const draft = normalizeDraftLatex(
+    QuestionDraftSchema.parse({
+      ...proseRes.data,
+      diagram_source: proseRes.data.diagram_source ?? renderedSvg,
+    }),
+  );
 
   if (draft.verification_route !== 'rdkit') {
     throw new RdkitVerificationError(

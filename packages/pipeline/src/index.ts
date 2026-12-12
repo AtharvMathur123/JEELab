@@ -95,6 +95,7 @@ export {
 
 export {
   createGeminiProviders,
+  repairInvalidJsonEscapes,
   supportsCustomTemperature,
   type CreateGeminiProvidersOptions,
   type GeminiModelsConfig,
@@ -201,6 +202,8 @@ export {
   StructuralValidationError,
   assertStructuralValidationPassed,
   checkBalancedLatex,
+  normalizeDraftLatex,
+  normalizeLatexDelimiters,
   validateQuestionStructure,
   type LatexBalanceCheckResult,
   type StructuralValidationInput,
@@ -216,6 +219,7 @@ export {
   createInMemorySimilarityDataSource,
   createPostgresSimilarityDataSource,
   runSimilarityGate,
+  stripJeeStructuralBoilerplate,
   type InMemorySimilarityPool,
   type SimilarQuestionMatch,
   type SimilarityDataSource,
