@@ -588,6 +588,154 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
       ).rejects.toThrow(/InvalidSmilesError/);
       expect(wrapSpy).not.toHaveBeenCalled();
     });
+
+    it('verifies both reactant and product SMILES in Docker RDKit but excludes products from diagram_source and returns null when no stem molecules are designated', async () => {
+      const composition = createMockIdeationComposition({
+        sub_branch: 'organic_chem',
+        chapter: 'Haloalkanes and Haloarenes',
+        question_type: 'single_choice',
+      });
+
+      // 1. Role-annotated molecules: BOTH reactant and product are verified,
+      //    while diagram_source matches ONLY the reactant (no reaction arrow or product).
+      const roleProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'rdkit',
+          question_type: 'single_choice',
+          sub_branch: 'organic_chem',
+          chapter: composition.chapter,
+          verification_script: 'rdkit:CC[C@H](Br)C -> CC[C@@H](F)C',
+          declared_constants: {},
+          numerical_tolerance: null,
+          expected_sanity_checks: ['SanitizeMol', 'AssignCIPLabels<=100'],
+          correct_answer_preview: 'A',
+          rdkit_payload: {
+            molecules: [
+              { smiles: 'CC[C@H](Br)C', role: 'reactant', label: 'Substrate' },
+              { smiles: 'CC[C@@H](F)C', role: 'product', label: 'Major Product' },
+            ],
+            reaction_smarts: '[C:1][Br:2]>>[C:1][F:2]',
+            options_smiles: {
+              A: 'CC[C@@H](F)C',
+              B: 'CC[C@H](F)C',
+              C: 'CC=CC',
+              D: 'CCCCF',
+            },
+            correct_answer_smiles: 'CC[C@@H](F)C',
+            render_svg: true,
+          },
+          modeling_notes: 'Verify reactant + product while rendering only reactant.',
+        }),
+      });
+
+      const directReactantOnly = await runRdkitSandbox({
+        smiles: 'CC[C@H](Br)C',
+        render: { kind: 'molecule', legend: 'Substrate' },
+      });
+      expect(directReactantOnly.ok).toBe(true);
+
+      const roleRes = await runRdkitWorker({
+        composition,
+        providers: roleProviders,
+        runRdkitSandbox,
+      });
+      expect(roleRes.sandboxOutput.ok).toBe(true);
+      expect(roleRes.sandboxOutput.distractors_verified).toBe(true);
+      expect(Array.isArray(roleRes.sandboxOutput.molecules)).toBe(true);
+      expect(roleRes.sandboxOutput.molecules).toHaveLength(2);
+      expect(roleRes.sandboxOutput.reaction_svg).toBeUndefined();
+      expect(roleRes.draft.diagram_source).toBe(
+        directReactantOnly.ok ? directReactantOnly.diagram_svg : null,
+      );
+
+      // 2. Product molecules MUST still be verified even if they are not drawn:
+      //    an invalid product SMILES must still fail RDKit verification hard.
+      const badProductProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'rdkit',
+          question_type: 'single_choice',
+          sub_branch: 'organic_chem',
+          chapter: composition.chapter,
+          verification_script: 'rdkit:bad_product_valence',
+          declared_constants: {},
+          numerical_tolerance: null,
+          expected_sanity_checks: ['SanitizeMol'],
+          correct_answer_preview: 'A',
+          rdkit_payload: {
+            molecules: [
+              { smiles: 'CC[C@H](Br)C', role: 'reactant' },
+              { smiles: 'C(C)(C)(C)(C)C', role: 'product' },
+            ],
+            render_svg: true,
+          },
+          modeling_notes: 'Invalid product valency must fail hard.',
+        }),
+      });
+      await expect(
+        runRdkitWorker({
+          composition,
+          providers: badProductProviders,
+          runRdkitSandbox,
+        }),
+      ).rejects.toThrow(/InvalidSmilesError/);
+
+      // 3. When NO stem molecules are designated (e.g. product-only molecules or
+      //    legacy un-annotated smiles + reaction_smarts without stem_smiles/role),
+      //    RDKit verifies all SMILES but draft.diagram_source MUST be null — even
+      //    if prose wrapping attempts to inject a diagram_source.
+      const noStemProviders = createMockProviders({
+        generateVerificationModel: () => ({
+          verification_route: 'rdkit',
+          question_type: 'single_choice',
+          sub_branch: 'organic_chem',
+          chapter: composition.chapter,
+          verification_script: 'rdkit:no_stem_designated',
+          declared_constants: {},
+          numerical_tolerance: null,
+          expected_sanity_checks: ['SanitizeMol'],
+          correct_answer_preview: 'A',
+          rdkit_payload: {
+            smiles: 'CC[C@H](Br)C',
+            molecules: [
+              { smiles: 'CC[C@@H](F)C', role: 'product', label: 'Major Product' },
+            ],
+            reaction_smarts: '[C:1][Br:2]>>[C:1][F:2]',
+            options_smiles: {
+              A: 'CC[C@@H](F)C',
+              B: 'CC[C@H](F)C',
+              C: 'CC=CC',
+              D: 'CCCCF',
+            },
+            correct_answer_smiles: 'CC[C@@H](F)C',
+            render_svg: true,
+          },
+          modeling_notes: 'No stem_smiles or role=reactant provided -> diagram_source null.',
+        }),
+        wrapVerifiedProblemProse: ({ composition: comp, modelSpec, sandboxOutput }) =>
+          createMockQuestionDraft({
+            batch_id: comp.batchId,
+            sub_branch: 'organic_chem',
+            subject: 'Chemistry',
+            chapter: comp.chapter,
+            question_type: 'single_choice',
+            declared_constants: {},
+            verification_route: 'rdkit',
+            verification_script: modelSpec.verification_script,
+            verification_output: sandboxOutput,
+            distractors_verified: true,
+            diagram_source: '<svg viewBox="0 0 100 100"><text>LEAKED</text></svg>',
+          }),
+      });
+
+      const noStemRes = await runRdkitWorker({
+        composition,
+        providers: noStemProviders,
+        runRdkitSandbox,
+      });
+      expect(noStemRes.sandboxOutput.ok).toBe(true);
+      expect(noStemRes.sandboxOutput.distractors_verified).toBe(true);
+      expect(noStemRes.draft.diagram_source).toBeNull();
+    });
   });
 
   describe('ragFactWorker (Inorganic Chemistry — No Python Sandbox + Fact-Check Judge)', () => {

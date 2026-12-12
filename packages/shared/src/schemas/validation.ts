@@ -70,6 +70,7 @@ export const VlmConsistencyVerdictSchema = z.object({
   angles_and_geometry_match: z.boolean(),
   stereocenters_match: z.boolean(),
   has_visual_overlap: z.boolean(),
+  leaks_answer: z.boolean().optional(),
   critique: z.string().trim().min(1),
   issues: z.array(z.string().trim().min(1)).default([]),
 });

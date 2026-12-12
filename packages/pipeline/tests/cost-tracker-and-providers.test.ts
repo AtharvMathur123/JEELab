@@ -1175,4 +1175,82 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
       }),
     ).rejects.toBeInstanceOf(PermanentLlmError);
   });
+
+  it('includes organic_chem stem_smiles / role anti-leak instructions and Stage 3 VLM answer-leak check in Gemini prompts', async () => {
+    const capturedInstructions: string[] = [];
+    const comp = createMockIdeationComposition({
+      sub_branch: 'organic_chem',
+      question_type: 'single_choice',
+    });
+
+    const generateMock = vi.fn(
+      async (params: { model: string; contents: unknown; config?: Record<string, unknown> }) => {
+        const instruction = String(params.config?.systemInstruction ?? '');
+        capturedInstructions.push(instruction);
+        if (instruction.includes('Inspect the rendered diagram')) {
+          return {
+            text: JSON.stringify({
+              passed: false,
+              labels_match: true,
+              angles_and_geometry_match: true,
+              stereocenters_match: true,
+              has_visual_overlap: false,
+              leaks_answer: true,
+              critique: 'Diagram depicts target product Q.',
+              issues: ['Leaks target product Q'],
+            }),
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 40, totalTokenCount: 140 },
+          };
+        }
+        return {
+          text: JSON.stringify({
+            verification_route: 'rdkit',
+            question_type: 'single_choice',
+            sub_branch: 'organic_chem',
+            chapter: comp.chapter,
+            verification_script: 'rdkit:stem_only',
+            declared_constants: {},
+            numerical_tolerance: null,
+            expected_sanity_checks: ['SanitizeMol'],
+            correct_answer_preview: 'A',
+            rdkit_payload: {
+              stem_smiles: ['CC[C@H](Br)C'],
+              molecules: [
+                { smiles: 'CC[C@H](Br)C', role: 'reactant', label: 'Substrate' },
+                { smiles: 'CC[C@@H](F)C', role: 'product', label: 'Product' },
+              ],
+              options_smiles: { A: 'CC[C@@H](F)C', B: 'CC[C@H](F)C' },
+              correct_answer_smiles: 'CC[C@@H](F)C',
+              render_svg: true,
+            },
+            modeling_notes: 'Stem-only RDKit payload check.',
+          }),
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 60, totalTokenCount: 160 },
+        };
+      },
+    );
+
+    const providers = createGeminiProviders({
+      client: { models: { generateContent: generateMock, embedContent: vi.fn() } },
+    });
+
+    const specRes = await providers.generator.generateVerificationModel({ composition: comp });
+    expect(specRes.data.rdkit_payload?.stem_smiles).toEqual(['CC[C@H](Br)C']);
+
+    const vlmRes = await providers.vlm.verifyDiagramConsistency({
+      questionId: comp.questionId,
+      statement: 'Identify major product Q formed upon SN2 displacement.',
+      sub_branch: 'organic_chem',
+      diagramSvg: '<svg viewBox="0 0 100 100"></svg>',
+    });
+    expect(vlmRes.data.leaks_answer).toBe(true);
+    expect(vlmRes.data.passed).toBe(false);
+
+    expect(capturedInstructions[0]).toContain('stem_smiles');
+    expect(capturedInstructions[0]).toContain('role="reactant"');
+    expect(capturedInstructions[0]).toContain('NEVER put target products');
+    expect(capturedInstructions[1]).toContain('Inspect the rendered diagram');
+    expect(capturedInstructions[1]).toContain('leaks_answer');
+    expect(capturedInstructions[1]).toContain('CRITICAL ANSWER-LEAK CHECK');
+  });
 });

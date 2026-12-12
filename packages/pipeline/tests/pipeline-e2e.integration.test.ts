@@ -161,6 +161,11 @@ describe('Task 3.10 (E2E): Full 5-Stage BullMQ Pipeline with Mocked Gemini + Rea
               correct_answer_preview: 'A',
               rdkit_payload: {
                 smiles: 'C[C@H](Cl)CC',
+                stem_smiles: ['C[C@H](Cl)CC'],
+                molecules: [
+                  { smiles: 'C[C@H](Cl)CC', role: 'reactant', label: 'Substrate' },
+                  { smiles: 'C[C@@H](I)CC', role: 'product', label: 'Product' },
+                ],
                 reaction_smarts: '[C:1][Cl:2]>>[C:1][I:2]',
                 options_smiles: {
                   A: 'C[C@@H](I)CC',

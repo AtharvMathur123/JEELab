@@ -11,7 +11,8 @@
   },
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "dev": "npx --yes tsx watch src/index.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

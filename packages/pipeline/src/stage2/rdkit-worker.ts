@@ -10,6 +10,8 @@ import {
 import {
   assertSandboxPassed,
   runRdkitSandbox,
+  type QuestionType,
+  type RdkitMoleculeEntry,
   type RdkitMoleculeSummary,
   type RdkitSandboxExecutionResult,
   type RdkitSandboxInput,
@@ -101,29 +103,105 @@ function collectMoleculeSummaries(
   return list;
 }
 
+function collectRoleReactantsFromEntries(
+  entries: Iterable<RdkitMoleculeEntry>,
+): string[] {
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== 'string' && entry.role === 'reactant') {
+      const smi = entry.smiles.trim();
+      if (smi.length > 0) {
+        out.push(smi);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts ONLY explicitly designated stem/reactant SMILES eligible for diagram
+ * rendering (`stem_smiles`, or `molecules` entries tagged `role: 'reactant'`).
+ * Un-annotated `smiles`, plain `molecules` strings, `options_smiles`, and
+ * `role: 'product'` entries are NEVER eligible for diagram rendering.
+ */
+export function extractDesignatedStemSmiles(
+  payload: VerificationModelSpec['rdkit_payload'],
+): string[] {
+  if (!payload) {
+    return [];
+  }
+  if (payload.stem_smiles !== undefined) {
+    return payload.stem_smiles
+      .map((smi) => smi.trim())
+      .filter((smi) => smi.length > 0);
+  }
+  if (!payload.molecules) {
+    return [];
+  }
+  return Array.isArray(payload.molecules)
+    ? collectRoleReactantsFromEntries(payload.molecules)
+    : collectRoleReactantsFromEntries(Object.values(payload.molecules));
+}
+
+export function buildRdkitSandboxInputFromPayload(
+  questionType: QuestionType,
+  payload: NonNullable<VerificationModelSpec['rdkit_payload']>,
+  cipCap: number = MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+): RdkitSandboxInput {
+  const designatedStem = extractDesignatedStemSmiles(payload);
+  return {
+    question_type: questionType,
+    smiles: payload.smiles,
+    stem_smiles: payload.stem_smiles,
+    molecules: payload.molecules,
+    reaction_smarts: payload.reaction_smarts,
+    steps: payload.steps,
+    options_smiles: payload.options_smiles,
+    correct_answer_smiles: payload.correct_answer_smiles,
+    render_svg: Boolean(payload.render_svg) && designatedStem.length > 0,
+    stem_only_svg: true,
+    max_recursive_iterations: cipCap,
+    strict_cip: true,
+  };
+}
+
+/**
+ * Resolves the SVG emitted for an organic-chemistry question draft.
+ * Only designated `stem_smiles` / `role: 'reactant'` diagrams are accepted;
+ * `reaction_svg` or un-designated product SVGs are rejected -> `null`.
+ */
+export function resolveStemOnlyRdkitDiagramSvg(
+  rdkitPayload: VerificationModelSpec['rdkit_payload'] | undefined,
+  rawSandboxResult: Pick<RdkitSandboxExecutionResult, 'ok'> & {
+    diagram_svg?: string;
+    reaction_svg?: string;
+  },
+): string | null {
+  if (!rawSandboxResult.ok) {
+    return null;
+  }
+  if (rdkitPayload) {
+    const designatedStem = extractDesignatedStemSmiles(rdkitPayload);
+    if (!rdkitPayload.render_svg || designatedStem.length === 0) {
+      return null;
+    }
+  }
+  return rawSandboxResult.diagram_svg ?? null;
+}
+
 function buildRdkitSandboxInput(
   modelSpec: VerificationModelSpec,
   cipCap: number,
 ): RdkitSandboxInput {
   const payload = modelSpec.rdkit_payload;
   if (payload) {
-    return {
-      question_type: modelSpec.question_type,
-      smiles: payload.smiles,
-      molecules: payload.molecules,
-      reaction_smarts: payload.reaction_smarts,
-      steps: payload.steps,
-      options_smiles: payload.options_smiles,
-      correct_answer_smiles: payload.correct_answer_smiles,
-      render_svg: payload.render_svg ?? true,
-      max_recursive_iterations: cipCap,
-      strict_cip: true,
-    };
+    return buildRdkitSandboxInputFromPayload(modelSpec.question_type, payload, cipCap);
   }
 
   return {
     script: modelSpec.verification_script,
     question_type: modelSpec.question_type,
+    stem_only_svg: true,
     max_recursive_iterations: cipCap,
     strict_cip: true,
   };
@@ -203,7 +281,10 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
 
   assertRdkitSandboxResultValid(sandboxInput, rawSandboxResult, cipCap);
 
-  const renderedSvg = rawSandboxResult.diagram_svg ?? rawSandboxResult.reaction_svg ?? null;
+  const renderedSvg = resolveStemOnlyRdkitDiagramSvg(
+    modelSpec.rdkit_payload,
+    rawSandboxResult,
+  );
 
   // Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
   const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
@@ -224,7 +305,7 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
   const draft = normalizeDraftLatex(
     QuestionDraftSchema.parse({
       ...proseRes.data,
-      diagram_source: proseRes.data.diagram_source ?? renderedSvg,
+      diagram_source: renderedSvg,
     }),
   );
 

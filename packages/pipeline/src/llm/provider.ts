@@ -10,6 +10,7 @@ import type {
   SyllabusQualityGateResult,
   VlmConsistencyVerdict,
 } from '@jeelab/shared';
+import type { RdkitMoleculeEntry } from '@jeelab/sandbox-orchestrator';
 import type { LlmRole, QuestionCostTracker, TokenUsage } from './cost-tracker.js';
 
 export class TransientLlmError extends Error {
@@ -72,7 +73,8 @@ export interface VerificationModelSpec {
   options_preview?: unknown;
   rdkit_payload?: {
     smiles?: string;
-    molecules?: Record<string, string> | string[];
+    stem_smiles?: string[];
+    molecules?: Record<string, RdkitMoleculeEntry> | RdkitMoleculeEntry[];
     reaction_smarts?: string;
     steps?: Array<Record<string, unknown>>;
     options_smiles?: Record<string, string>;

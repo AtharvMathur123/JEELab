@@ -105,6 +105,22 @@ export const SympySandboxOutputSchema = z.discriminatedUnion('ok', [
 
 export type SympySandboxOutput = z.infer<typeof SympySandboxOutputSchema>;
 
+export const RdkitMoleculeRoleSchema = z.enum(['reactant', 'product']);
+export type RdkitMoleculeRole = z.infer<typeof RdkitMoleculeRoleSchema>;
+
+export const RdkitLabeledMoleculeSchema = z.object({
+  smiles: z.string().trim().min(1),
+  role: RdkitMoleculeRoleSchema,
+  label: z.string().trim().min(1).optional(),
+});
+export type RdkitLabeledMolecule = z.infer<typeof RdkitLabeledMoleculeSchema>;
+
+export const RdkitMoleculeEntrySchema = z.union([
+  z.string().trim().min(1),
+  RdkitLabeledMoleculeSchema,
+]);
+export type RdkitMoleculeEntry = z.infer<typeof RdkitMoleculeEntrySchema>;
+
 export const RdkitMoleculeSummarySchema = z.object({
   input_smiles: z.string(),
   canonical_smiles: z.string(),
@@ -117,6 +133,8 @@ export const RdkitMoleculeSummarySchema = z.object({
   double_bond_stereo: z.array(z.record(z.string(), z.unknown())),
   cip_labels: z.record(z.string(), z.string()),
   bond_cip_labels: z.record(z.string(), z.string()),
+  role: RdkitMoleculeRoleSchema.optional(),
+  label: z.string().optional(),
 });
 
 export type RdkitMoleculeSummary = z.infer<typeof RdkitMoleculeSummarySchema>;
@@ -126,7 +144,13 @@ export const RdkitSandboxInputSchema = z
     script: z.string().trim().min(1).optional(),
     question_type: QuestionTypeSchema.nullable().optional(),
     smiles: z.string().optional(),
-    molecules: z.union([z.array(z.string()), z.record(z.string(), z.string())]).optional(),
+    stem_smiles: z.array(z.string().trim().min(1)).optional(),
+    molecules: z
+      .union([
+        z.array(RdkitMoleculeEntrySchema),
+        z.record(z.string(), RdkitMoleculeEntrySchema),
+      ])
+      .optional(),
     reaction_smarts: z.string().optional(),
     steps: z.array(z.record(z.string(), z.unknown())).optional(),
     reactants: z.array(z.string()).optional(),
@@ -137,6 +161,7 @@ export const RdkitSandboxInputSchema = z
     max_recursive_iterations: z.number().int().min(1).max(100).optional(),
     strict_cip: z.boolean().optional(),
     render_svg: z.boolean().optional(),
+    stem_only_svg: z.boolean().optional(),
     render: z.record(z.string(), z.unknown()).optional(),
     options_smiles: z.record(z.string(), z.string()).optional(),
     correct_answer_smiles: z.union([z.string(), z.array(z.string())]).optional(),
@@ -146,6 +171,7 @@ export const RdkitSandboxInputSchema = z
     (payload) =>
       payload.script !== undefined ||
       payload.smiles !== undefined ||
+      payload.stem_smiles !== undefined ||
       payload.molecules !== undefined ||
       payload.reaction_smarts !== undefined ||
       payload.steps !== undefined ||
@@ -155,7 +181,7 @@ export const RdkitSandboxInputSchema = z
       payload.options_smiles !== undefined,
     {
       message:
-        'RDKit payload must supply "script" or a declarative task (smiles, molecules, reaction_smarts, steps, reactants, products, render, options_smiles)',
+        'RDKit payload must supply "script" or a declarative task (smiles, stem_smiles, molecules, reaction_smarts, steps, reactants, products, render, options_smiles)',
     },
   );
 
@@ -170,6 +196,7 @@ export const RdkitSandboxSuccessSchema = z.object({
   stderr: z.string(),
   duration_ms: z.number().int().nonnegative(),
   molecule: RdkitMoleculeSummarySchema.optional(),
+  stem_molecules: z.array(RdkitMoleculeSummarySchema).optional(),
   molecules: z
     .union([
       z.array(RdkitMoleculeSummarySchema),

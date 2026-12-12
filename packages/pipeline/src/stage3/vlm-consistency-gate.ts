@@ -238,7 +238,8 @@ export async function runVlmConsistencyGate(
     rawVerdict.labels_match &&
     rawVerdict.angles_and_geometry_match &&
     rawVerdict.stereocenters_match &&
-    !rawVerdict.has_visual_overlap;
+    !rawVerdict.has_visual_overlap &&
+    rawVerdict.leaks_answer !== true;
 
   const verdict: VlmConsistencyVerdict = VlmConsistencyVerdictSchema.parse({
     ...rawVerdict,
@@ -257,6 +258,7 @@ export async function runVlmConsistencyGate(
       angles_and_geometry_match: verdict.angles_and_geometry_match,
       stereocenters_match: verdict.stereocenters_match,
       has_visual_overlap: verdict.has_visual_overlap,
+      leaks_answer: verdict.leaks_answer ?? false,
       critique: verdict.critique,
       issues: verdict.issues,
       expected_labels: input.expectedLabels ?? [],

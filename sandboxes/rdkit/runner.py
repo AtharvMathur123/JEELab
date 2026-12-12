@@ -701,6 +701,59 @@ def render_molecule_svg(
     return _clean_and_validate_rdkit_svg(drawer.GetDrawingText(), w, h)
 
 
+def render_molecules_grid_svg(
+    targets: Sequence[tuple[str, str]],
+    *,
+    panel_width: int = DEFAULT_MOL_SVG_WIDTH,
+    panel_height: int = DEFAULT_MOL_SVG_HEIGHT,
+    include_cip_labels: bool = True,
+    kekulize: bool = True,
+    max_recursive_iterations: int = MAX_CIP_RECURSIVE_ITERATIONS,
+    strict_cip: bool = True,
+) -> str:
+    """Render one or more stem/reactant 2D molecules into a single standalone SVG."""
+    if not targets:
+        raise SvgRenderError("render_molecules_grid_svg requires at least one SMILES target")
+    if len(targets) == 1:
+        smi, legend = targets[0]
+        return render_molecule_svg(
+            smi,
+            width=panel_width,
+            height=panel_height,
+            legend=legend,
+            include_cip_labels=include_cip_labels,
+            kekulize=kekulize,
+            max_recursive_iterations=max_recursive_iterations,
+            strict_cip=strict_cip,
+        )
+
+    pw, ph = _validate_svg_dimensions(panel_width, panel_height)
+    cap = validate_cip_iteration_cap(max_recursive_iterations)
+    cols = min(len(targets), 2)
+    rows = math.ceil(len(targets) / cols)
+    total_w = cols * pw
+    total_h = rows * ph
+
+    prepared_mols: list[Chem.Mol] = []
+    legends: list[str] = []
+    for idx, (smi, legend) in enumerate(targets):
+        if not isinstance(legend, str):
+            raise SvgRenderError(f"legend must be a string, got {type(legend).__name__}")
+        if EXTERNAL_URL_RE.search(legend):
+            raise SvgRenderError("External URL references are forbidden in SVG legend")
+        mol = validate_and_sanitize_smiles(smi, label=f"stem_smiles[{idx}]", compute_2d=True)
+        if include_cip_labels:
+            assign_cip_stereocenters(mol, max_recursive_iterations=cap, strict=strict_cip)
+        prepared_mols.append(rdMolDraw2D.PrepareMolForDrawing(mol, kekulize=kekulize))
+        legends.append(legend)
+
+    drawer = rdMolDraw2D.MolDraw2DSVG(total_w, total_h, pw, ph)
+    _configure_draw_options(drawer, include_cip_labels=include_cip_labels)
+    drawer.DrawMolecules(prepared_mols, legends=legends)
+    drawer.FinishDrawing()
+    return _clean_and_validate_rdkit_svg(drawer.GetDrawingText(), total_w, total_h)
+
+
 def render_reaction_svg(
     *,
     reaction_smarts: str | None = None,
@@ -858,12 +911,22 @@ def _validate_input_payload(payload: Any) -> dict[str, Any]:
 
     has_declarative_work = any(
         payload.get(k) is not None
-        for k in ("smiles", "molecules", "reaction_smarts", "steps", "reactants", "products", "render", "options_smiles")
+        for k in (
+            "smiles",
+            "stem_smiles",
+            "molecules",
+            "reaction_smarts",
+            "steps",
+            "reactants",
+            "products",
+            "render",
+            "options_smiles",
+        )
     )
     if script is None and not has_declarative_work:
         raise InputError(
             "Payload must supply 'script' or a declarative RDKit task "
-            "(smiles, molecules, reaction_smarts, steps, render, options_smiles)"
+            "(smiles, stem_smiles, molecules, reaction_smarts, steps, render, options_smiles)"
         )
 
     out = dict(payload)
@@ -872,10 +935,82 @@ def _validate_input_payload(payload: Any) -> dict[str, Any]:
     return out
 
 
+VALID_MOLECULE_ROLES = frozenset({"reactant", "product"})
+
+
+def _analyze_molecule_entry(
+    entry: Any,
+    *,
+    label: str,
+    max_recursive_iterations: int,
+    strict_cip: bool,
+) -> tuple[dict[str, Any], str, str | None, str | None]:
+    """Analyze either a SMILES string or a `{smiles, role, label}` molecule descriptor."""
+    if isinstance(entry, str):
+        summary = analyze_smiles(
+            entry,
+            label=label,
+            max_recursive_iterations=max_recursive_iterations,
+            strict_cip=strict_cip,
+        )
+        return summary, entry, None, None
+
+    if isinstance(entry, Mapping):
+        smi = entry.get("smiles")
+        if not isinstance(smi, str) or not smi.strip():
+            raise InputError(f"{label}.smiles must be a non-empty SMILES string")
+        role = entry.get("role")
+        if role not in VALID_MOLECULE_ROLES:
+            raise InputError(
+                f"{label}.role must be 'reactant' or 'product', got {role!r}"
+            )
+        mol_label = entry.get("label")
+        if mol_label is not None and not isinstance(mol_label, str):
+            raise InputError(f"{label}.label must be a string when provided")
+        summary = analyze_smiles(
+            smi,
+            label=label,
+            max_recursive_iterations=max_recursive_iterations,
+            strict_cip=strict_cip,
+        )
+        summary["role"] = role
+        if mol_label:
+            summary["label"] = mol_label
+        return summary, smi, role, mol_label
+
+    raise InputError(
+        f"{label} must be a SMILES string or a {{smiles, role}} object"
+    )
+
+
+def _filter_non_product_stem_targets(
+    targets: Sequence[tuple[str, str]],
+    *,
+    forbidden_product_canonicals: set[str],
+    max_recursive_iterations: int,
+    strict_cip: bool,
+) -> list[tuple[str, str]]:
+    """Exclude any molecule whose canonical SMILES matches a verified product."""
+    if not forbidden_product_canonicals:
+        return list(targets)
+    kept: list[tuple[str, str]] = []
+    for idx, (smi, legend) in enumerate(targets):
+        canon = analyze_smiles(
+            smi,
+            label=f"stem_target[{idx}]",
+            max_recursive_iterations=max_recursive_iterations,
+            strict_cip=strict_cip,
+        )["canonical_smiles"]
+        if canon not in forbidden_product_canonicals:
+            kept.append((smi, legend))
+    return kept
+
+
 def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
     cap = int(payload["max_recursive_iterations"])
     strict_cip = bool(payload.get("strict_cip", True))
     render_flag = bool(payload.get("render_svg", False))
+    stem_only_svg = bool(payload.get("stem_only_svg", False))
     render_spec = payload.get("render")
     if render_spec is not None and not isinstance(render_spec, Mapping):
         raise InputError("'render' must be a JSON object when provided")
@@ -888,6 +1023,12 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("question_type") is not None:
         response["question_type"] = payload["question_type"]
 
+    stem_targets: list[tuple[str, str]] = []
+    role_reactant_targets: list[tuple[str, str]] = []
+    has_explicit_stem_smiles = payload.get("stem_smiles") is not None
+    has_role_annotated_molecules = False
+    forbidden_product_canonicals: set[str] = set()
+
     if payload.get("smiles") is not None:
         mol_summary = analyze_smiles(
             payload["smiles"],
@@ -896,55 +1037,123 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             strict_cip=strict_cip,
         )
         response["molecule"] = mol_summary
-        if render_flag and render_spec is None:
+        if (
+            render_flag
+            and render_spec is None
+            and not stem_only_svg
+            and not has_explicit_stem_smiles
+        ):
             response["diagram_svg"] = render_molecule_svg(
                 payload["smiles"],
                 max_recursive_iterations=cap,
                 strict_cip=strict_cip,
             )
 
+    if has_explicit_stem_smiles:
+        raw_stem = payload["stem_smiles"]
+        if isinstance(raw_stem, (str, bytes)) or not isinstance(raw_stem, Sequence):
+            raise InputError("'stem_smiles' must be a list of SMILES strings")
+        stem_summaries: list[dict[str, Any]] = []
+        for idx, smi in enumerate(raw_stem):
+            summary = analyze_smiles(
+                smi,
+                label=f"stem_smiles[{idx}]",
+                max_recursive_iterations=cap,
+                strict_cip=strict_cip,
+            )
+            stem_summaries.append(summary)
+            stem_targets.append((smi, ""))
+        response["stem_molecules"] = stem_summaries
+
     if payload.get("molecules") is not None:
         raw_mols = payload["molecules"]
         if isinstance(raw_mols, Mapping):
-            response["molecules"] = {
-                str(k): analyze_smiles(
-                    v,
-                    label=f"molecules[{k!r}]",
+            analyzed_map: dict[str, dict[str, Any]] = {}
+            svg_targets_map: dict[str, str] = {}
+            for k, entry in raw_mols.items():
+                key_str = str(k)
+                summary, smi, role, mol_label = _analyze_molecule_entry(
+                    entry,
+                    label=f"molecules[{key_str!r}]",
                     max_recursive_iterations=cap,
                     strict_cip=strict_cip,
                 )
-                for k, v in raw_mols.items()
-            }
-            if render_flag:
+                analyzed_map[key_str] = summary
+                if role is not None:
+                    has_role_annotated_molecules = True
+                    if role == "reactant":
+                        role_reactant_targets.append((smi, mol_label or ""))
+                        svg_targets_map[key_str] = smi
+                    else:
+                        forbidden_product_canonicals.add(summary["canonical_smiles"])
+                elif not stem_only_svg and not has_explicit_stem_smiles:
+                    svg_targets_map[key_str] = smi
+            response["molecules"] = analyzed_map
+            if render_flag and svg_targets_map and (not stem_only_svg or has_role_annotated_molecules):
                 response["molecule_svgs"] = {
-                    str(k): render_molecule_svg(
-                        v,
+                    k: render_molecule_svg(
+                        smi,
                         max_recursive_iterations=cap,
                         strict_cip=strict_cip,
                     )
-                    for k, v in raw_mols.items()
+                    for k, smi in svg_targets_map.items()
                 }
         elif isinstance(raw_mols, Sequence) and not isinstance(raw_mols, (str, bytes)):
-            response["molecules"] = [
-                analyze_smiles(
-                    v,
-                    label=f"molecules[{i}]",
+            analyzed_list: list[dict[str, Any]] = []
+            svg_targets_list: list[str] = []
+            for idx, entry in enumerate(raw_mols):
+                summary, smi, role, mol_label = _analyze_molecule_entry(
+                    entry,
+                    label=f"molecules[{idx}]",
                     max_recursive_iterations=cap,
                     strict_cip=strict_cip,
                 )
-                for i, v in enumerate(raw_mols)
-            ]
-            if render_flag:
+                analyzed_list.append(summary)
+                if role is not None:
+                    has_role_annotated_molecules = True
+                    if role == "reactant":
+                        role_reactant_targets.append((smi, mol_label or ""))
+                        svg_targets_list.append(smi)
+                    else:
+                        forbidden_product_canonicals.add(summary["canonical_smiles"])
+                elif not stem_only_svg and not has_explicit_stem_smiles:
+                    svg_targets_list.append(smi)
+            response["molecules"] = analyzed_list
+            if render_flag and svg_targets_list and (not stem_only_svg or has_role_annotated_molecules):
                 response["molecule_svgs"] = [
                     render_molecule_svg(
-                        v,
+                        smi,
                         max_recursive_iterations=cap,
                         strict_cip=strict_cip,
                     )
-                    for v in raw_mols
+                    for smi in svg_targets_list
                 ]
         else:
-            raise InputError("'molecules' must be a list or mapping of SMILES strings")
+            raise InputError("'molecules' must be a list or mapping of SMILES strings or molecule objects")
+
+    if payload.get("products") is not None:
+        raw_products = payload["products"]
+        if isinstance(raw_products, (str, bytes)) or not isinstance(raw_products, Sequence):
+            raise InputError("'products' must be a list of SMILES strings")
+        explicit_product_details: list[dict[str, Any]] = []
+        for idx, smi in enumerate(raw_products):
+            p_summary = analyze_smiles(
+                smi,
+                label=f"products[{idx}]",
+                max_recursive_iterations=cap,
+                strict_cip=strict_cip,
+            )
+            explicit_product_details.append(p_summary)
+            forbidden_product_canonicals.add(p_summary["canonical_smiles"])
+        if payload.get("steps") is None and payload.get("reaction_smarts") is None:
+            response["products"] = [p["canonical_smiles"] for p in explicit_product_details]
+            response["product_details"] = explicit_product_details
+
+    allow_reaction_svg = (
+        not stem_only_svg
+        and not has_explicit_stem_smiles
+        and not has_role_annotated_molecules
+    )
 
     if payload.get("steps") is not None:
         pipeline_res = run_reaction_pipeline(
@@ -957,7 +1166,9 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
         response["pipeline"] = pipeline_res
         response["products"] = pipeline_res["final_products"]
         response["product_details"] = pipeline_res["final_product_details"]
-        if render_flag and render_spec is None:
+        for p_detail in pipeline_res["final_product_details"]:
+            forbidden_product_canonicals.add(p_detail["canonical_smiles"])
+        if render_flag and render_spec is None and allow_reaction_svg:
             first_step = pipeline_res["steps"][0]
             last_step = pipeline_res["steps"][-1]
             response["reaction_svg"] = render_reaction_svg(
@@ -980,7 +1191,9 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             response["reaction"] = rxn_res
             response["products"] = rxn_res["primary_products"]
             response["product_details"] = rxn_res["primary_product_details"]
-            if render_flag and render_spec is None:
+            for p_detail in rxn_res["primary_product_details"]:
+                forbidden_product_canonicals.add(p_detail["canonical_smiles"])
+            if render_flag and render_spec is None and allow_reaction_svg:
                 response["reaction_svg"] = render_reaction_svg(
                     reactants=rxn_res["reactants"],
                     products=rxn_res["primary_products"],
@@ -993,7 +1206,7 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             # Validate reaction SMARTS syntax even when reactants are omitted.
             _parse_reaction_smarts(payload["reaction_smarts"])
             response["reaction_smarts"] = payload["reaction_smarts"].strip()
-            if render_flag and render_spec is None:
+            if render_flag and render_spec is None and allow_reaction_svg:
                 response["reaction_svg"] = render_reaction_svg(
                     reaction_smarts=payload["reaction_smarts"],
                     max_recursive_iterations=cap,
@@ -1009,6 +1222,56 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
         )
         response["options_validation"] = opts_out
         response["distractors_verified"] = True
+
+    if (
+        stem_only_svg
+        and payload.get("correct_answer_smiles") is not None
+        and (
+            payload.get("steps") is not None
+            or payload.get("reaction_smarts") is not None
+            or has_role_annotated_molecules
+            or payload.get("products") is not None
+        )
+    ):
+        ans_smiles = payload["correct_answer_smiles"]
+        ans_list = [ans_smiles] if isinstance(ans_smiles, str) else list(ans_smiles)
+        for idx, smi in enumerate(ans_list):
+            forbidden_product_canonicals.add(
+                analyze_smiles(
+                    smi,
+                    label=f"correct_answer_smiles[{idx}]",
+                    max_recursive_iterations=cap,
+                    strict_cip=strict_cip,
+                )["canonical_smiles"]
+            )
+
+    if (
+        (stem_only_svg or has_explicit_stem_smiles or has_role_annotated_molecules)
+        and render_flag
+        and render_spec is None
+    ):
+        designated_targets = (
+            stem_targets
+            if has_explicit_stem_smiles
+            else role_reactant_targets
+            if has_role_annotated_molecules
+            else []
+        )
+        safe_targets = _filter_non_product_stem_targets(
+            designated_targets,
+            forbidden_product_canonicals=forbidden_product_canonicals,
+            max_recursive_iterations=cap,
+            strict_cip=strict_cip,
+        )
+        if safe_targets:
+            response["diagram_svg"] = render_molecules_grid_svg(
+                safe_targets,
+                max_recursive_iterations=cap,
+                strict_cip=strict_cip,
+            )
+        else:
+            response.pop("diagram_svg", None)
+        response.pop("reaction_svg", None)
 
     if render_spec is not None:
         kind = render_spec.get("kind", "molecule")
@@ -1027,6 +1290,10 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             )
             response["diagram_svg"] = svg
         elif kind == "reaction":
+            if stem_only_svg:
+                raise SvgRenderError(
+                    "Reaction SVG rendering is forbidden when stem_only_svg=True (answer-leak prevention)"
+                )
             svg = render_reaction_svg(
                 reaction_smarts=render_spec.get("reaction_smarts") or payload.get("reaction_smarts"),
                 reactants=render_spec.get("reactants") or payload.get("reactants"),
@@ -1050,6 +1317,7 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _execute_script_job(payload: dict[str, Any]) -> dict[str, Any]:
     cap = int(payload["max_recursive_iterations"])
+    stem_only_svg = bool(payload.get("stem_only_svg", False))
     _install_script_cip_cap_guard()
 
     script_globals: dict[str, Any] = {
@@ -1102,26 +1370,70 @@ def _execute_script_job(payload: dict[str, Any]) -> dict[str, Any]:
                 max_recursive_iterations=cap,
             )
             res_out["distractors_verified"] = True
-        if result_obj.get("diagram_svg") is not None:
-            svg_val = result_obj["diagram_svg"]
-            validate_svg_security(svg_val)
-            res_out["diagram_svg"] = svg_val
-        elif result_obj.get("diagram_smiles") is not None:
-            res_out["diagram_svg"] = render_molecule_svg(
-                result_obj["diagram_smiles"],
+
+        forbidden_canonicals: set[str] = set()
+        for prod_field in ("products", "correct_answer_smiles"):
+            val = result_obj.get(prod_field)
+            if val is not None:
+                seq = [val] if isinstance(val, str) else list(val)
+                for idx, smi in enumerate(seq):
+                    if isinstance(smi, str) and smi.strip():
+                        forbidden_canonicals.add(
+                            analyze_smiles(
+                                smi,
+                                label=f"RESULT.{prod_field}[{idx}]",
+                                max_recursive_iterations=cap,
+                            )["canonical_smiles"]
+                        )
+
+        if result_obj.get("stem_smiles") is not None:
+            raw_stem = result_obj["stem_smiles"]
+            if isinstance(raw_stem, (str, bytes)) or not isinstance(raw_stem, Sequence):
+                raise InputError("RESULT['stem_smiles'] must be a list of SMILES strings")
+            stem_targets: list[tuple[str, str]] = []
+            stem_summaries: list[dict[str, Any]] = []
+            for idx, smi in enumerate(raw_stem):
+                stem_summaries.append(
+                    analyze_smiles(
+                        smi,
+                        label=f"RESULT.stem_smiles[{idx}]",
+                        max_recursive_iterations=cap,
+                    )
+                )
+                stem_targets.append((smi, ""))
+            res_out["stem_molecules"] = stem_summaries
+            safe_targets = _filter_non_product_stem_targets(
+                stem_targets,
+                forbidden_product_canonicals=forbidden_canonicals,
                 max_recursive_iterations=cap,
+                strict_cip=True,
             )
-        elif result_obj.get("diagram_reaction") is not None:
-            dr = result_obj["diagram_reaction"]
-            if not isinstance(dr, Mapping):
-                raise SvgRenderError("RESULT['diagram_reaction'] must be a mapping")
-            res_out["diagram_svg"] = render_reaction_svg(
-                reaction_smarts=dr.get("reaction_smarts"),
-                reactants=dr.get("reactants"),
-                products=dr.get("products"),
-                agents=dr.get("agents"),
-                max_recursive_iterations=cap,
-            )
+            if safe_targets:
+                res_out["diagram_svg"] = render_molecules_grid_svg(
+                    safe_targets,
+                    max_recursive_iterations=cap,
+                )
+        elif not stem_only_svg:
+            if result_obj.get("diagram_svg") is not None:
+                svg_val = result_obj["diagram_svg"]
+                validate_svg_security(svg_val)
+                res_out["diagram_svg"] = svg_val
+            elif result_obj.get("diagram_smiles") is not None:
+                res_out["diagram_svg"] = render_molecule_svg(
+                    result_obj["diagram_smiles"],
+                    max_recursive_iterations=cap,
+                )
+            elif result_obj.get("diagram_reaction") is not None:
+                dr = result_obj["diagram_reaction"]
+                if not isinstance(dr, Mapping):
+                    raise SvgRenderError("RESULT['diagram_reaction'] must be a mapping")
+                res_out["diagram_svg"] = render_reaction_svg(
+                    reaction_smarts=dr.get("reaction_smarts"),
+                    reactants=dr.get("reactants"),
+                    products=dr.get("products"),
+                    agents=dr.get("agents"),
+                    max_recursive_iterations=cap,
+                )
         for passthrough in ("correct_answer", "correct_answer_smiles", "products", "cip_labels"):
             if passthrough in result_obj:
                 res_out[passthrough] = result_obj[passthrough]

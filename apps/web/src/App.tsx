@@ -1,0 +1,52 @@
+import { useState } from 'react';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import { AuthModal, type AuthMode } from './components/AuthModal';
+import { Header } from './components/Header';
+import { useSession } from './lib/hooks';
+import { PracticeArenaPage } from './pages/PracticeArenaPage';
+import { ReviewQueuePage } from './pages/ReviewQueuePage';
+
+export function App() {
+  const sessionQuery = useSession();
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>('login');
+
+  const handleOpenAuth = (mode: AuthMode) => {
+    setAuthMode(mode);
+    setAuthModalOpen(true);
+  };
+
+  return (
+    <div className="min-h-dvh bg-slate-50 text-slate-900">
+      <Header
+        user={sessionQuery.data ?? null}
+        isLoadingSession={sessionQuery.isLoading}
+        onOpenAuth={handleOpenAuth}
+      />
+
+      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <PracticeArenaPage
+                user={sessionQuery.data ?? null}
+                onOpenAuth={handleOpenAuth}
+              />
+            }
+          />
+          <Route path="/review" element={<ReviewQueuePage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </main>
+
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authMode}
+        onClose={() => setAuthModalOpen(false)}
+      />
+    </div>
+  );
+}
+
+export default App;

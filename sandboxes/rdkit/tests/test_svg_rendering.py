@@ -154,3 +154,69 @@ def test_svg_rendering_rejects_invalid_inputs():
         render_reaction_svg(reactants=["CCO"])
     with pytest.raises(ReactionError):
         render_reaction_svg(reaction_smarts="not_a_reaction")
+
+
+def test_stem_only_svg_verifies_products_without_leaking_them_into_diagram_svg(run_runner_cli):
+    # Role-annotated molecules + reaction_smarts + stem_only_svg=True verifies ALL molecules,
+    # emits zero reaction_svg, and renders ONLY the reactant into diagram_svg.
+    code_role, out_role = run_runner_cli(
+        {
+            "molecules": [
+                {"smiles": "C[C@H](Br)CC", "role": "reactant", "label": "Substrate"},
+                {"smiles": "C[C@@H](F)CC", "role": "product", "label": "Product"},
+            ],
+            "reaction_smarts": "[C:1][Br:2]>>[C:1][F:2]",
+            "options_smiles": {
+                "A": "C[C@@H](F)CC",
+                "B": "C[C@H](F)CC",
+            },
+            "correct_answer_smiles": "C[C@@H](F)CC",
+            "render_svg": True,
+            "stem_only_svg": True,
+        }
+    )
+    assert code_role == 0
+    assert out_role["ok"] is True
+    assert len(out_role["molecules"]) == 2
+    assert out_role["molecules"][0]["role"] == "reactant"
+    assert out_role["molecules"][1]["role"] == "product"
+    assert out_role["distractors_verified"] is True
+    assert "reaction_svg" not in out_role
+
+    # The rendered diagram_svg must match standalone rendering of ONLY the reactant (not reaction/product)
+    reactant_only_svg = render_molecule_svg("C[C@H](Br)CC", legend="Substrate")
+    assert out_role["diagram_svg"] == reactant_only_svg
+
+    # If stem_smiles accidentally includes the product alongside reactant, product is excluded
+    code_leak_guard, out_leak_guard = run_runner_cli(
+        {
+            "stem_smiles": ["C[C@H](Br)CC", "C[C@@H](F)CC"],
+            "molecules": [
+                {"smiles": "C[C@H](Br)CC", "role": "reactant"},
+                {"smiles": "C[C@@H](F)CC", "role": "product"},
+            ],
+            "render_svg": True,
+            "stem_only_svg": True,
+        }
+    )
+    assert code_leak_guard == 0
+    assert out_leak_guard["diagram_svg"] == render_molecule_svg("C[C@H](Br)CC")
+
+    # When NO stem molecules are designated (e.g., product-only or un-roled reaction),
+    # RDKit verifies everything but returns NO diagram_svg.
+    code_none, out_none = run_runner_cli(
+        {
+            "molecules": [{"smiles": "C[C@@H](F)CC", "role": "product"}],
+            "options_smiles": {
+                "A": "C[C@@H](F)CC",
+                "B": "C[C@H](F)CC",
+            },
+            "correct_answer_smiles": "C[C@@H](F)CC",
+            "render_svg": True,
+            "stem_only_svg": True,
+        }
+    )
+    assert code_none == 0
+    assert out_none["ok"] is True
+    assert "diagram_svg" not in out_none
+    assert "reaction_svg" not in out_none

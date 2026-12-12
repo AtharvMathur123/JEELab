@@ -15,6 +15,7 @@ import {
   VlmConsistencyVerdictSchema,
   type QuestionDraft,
 } from '@jeelab/shared';
+import { RdkitMoleculeEntrySchema } from '@jeelab/sandbox-orchestrator';
 import {
   loadPipelineEnv,
   requireGeminiApiKey,
@@ -131,7 +132,13 @@ const VerificationModelSpecSchema: z.ZodType<VerificationModelSpec> = z
       z
         .object({
           smiles: z.string().optional(),
-          molecules: z.union([z.record(z.string(), z.string()), z.array(z.string())]).optional(),
+          stem_smiles: z.array(z.string().trim().min(1)).optional(),
+          molecules: z
+            .union([
+              z.record(z.string(), RdkitMoleculeEntrySchema),
+              z.array(RdkitMoleculeEntrySchema),
+            ])
+            .optional(),
           reaction_smarts: z.string().optional(),
           steps: z.array(z.record(z.string(), z.unknown())).optional(),
           options_smiles: z.record(z.string(), z.string()).optional(),
@@ -411,7 +418,7 @@ const VERIFICATION_MODEL_SPEC_CONTRACT = [
   '  "expected_sanity_checks": ["<sanity_check_name>"],',
   '  "correct_answer_preview": <number | string | string[] | object>,',
   '  "options_preview": { "A": "<pure_sympy_expr>", "B": "<pure_sympy_expr>", ... } (REQUIRED non-null expression map for any non-numerical sympy question_type; omit for numerical),',
-  '  "rdkit_payload": { "smiles": "<SMILES>", "molecules": {"A": "<SMILES>"} | ["<SMILES>"], "reaction_smarts": "<SMARTS>", "steps": [{}], "options_smiles": {"A": "<SMILES>"}, "correct_answer_smiles": "<SMILES>" | ["<SMILES>"], "render_svg": true } (optional; required for rdkit route, omit if unused),',
+  '  "rdkit_payload": { "smiles": "<starting_reactant_SMILES>", "stem_smiles": ["<stem_or_reactant_SMILES_to_draw>"], "molecules": [{"smiles": "<SMILES>", "role": "reactant" | "product", "label": "<optional>"}] | {"<key>": {"smiles": "<SMILES>", "role": "reactant" | "product"}}, "reaction_smarts": "<SMARTS>", "steps": [{}], "options_smiles": {"A": "<SMILES>"}, "correct_answer_smiles": "<SMILES>" | ["<SMILES>"], "render_svg": true | false } (optional; required for rdkit route, omit if unused),',
   '  "diagram_primitives": { "width": 480, "height": 300, "title": "<title>", "primitives": [{"type": "line|arrow|vector|rect|mass|circle|pulley|ellipse|polygon|polyline|curve|arc|text|axes|resistor|spring|capacitor|inductor|battery|lens|mirror", "...": "..."}] } (optional; omit rather than setting to null),',
   '  "modeling_notes": "<non-empty string>"',
   '}',
@@ -422,6 +429,7 @@ const VERIFICATION_MODEL_SPEC_CONTRACT = [
   '- For ANY non-numerical sympy question_type (single_choice, multi_correct, match_list, paragraph): numerical_tolerance MUST be null, and you MUST populate non-null options_preview AND matching RESULT["options"] using pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct.',
   '- Example single_choice/multi_correct: "options_preview": {"A": "2*g*h", "B": "g*h", "C": "g*h/2", "D": "4*g*h"}, "correct_answer_preview": "A" (or ["A", "C"] for multi_correct).',
   '- Example match_list: "options_preview": {"A": "(1, 2, 3, 4)", "B": "(2, 1, 4, 3)", "C": "(3, 4, 1, 2)", "D": "(4, 3, 2, 1)"}, "correct_answer_preview": "A" (or {"left": {"P": "m*g", "Q": "2*m*g"}, "right": {"1": "m*g", "2": "2*m*g"}} with "correct_answer_preview": {"P": "1", "Q": "2"}).',
+  '- For organic_chem (rdkit): Verify ALL molecules in RDKit (reactants, products, options_smiles, correct_answer_smiles), using role="reactant" vs role="product" on molecules entries. CRITICAL ANTI-LEAK RULE: NEVER put target products, intermediates being asked for, or answer SMILES into stem_smiles or role="reactant". ONLY put starting materials/stem structures intended for student display into stem_smiles (or role="reactant"). If no stem diagram is needed, set render_svg=false and omit stem_smiles.',
   '- Never set optional fields (diagram_primitives, rdkit_payload) to null; omit them when unused.',
   '- Every physical constant used numerically (e.g. g, R, pi, G, c, h, k_B, N_A, e, epsilon_0, mu_0) MUST appear with its exact numeric value in both declared_constants and RESULT["constants_used"].',
   '- expected_sanity_checks must only list check "name" strings executed in RESULT["sanity_checks"] (or []).',
@@ -489,13 +497,14 @@ const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
 const VLM_CONSISTENCY_CONTRACT = [
   'Return ONLY a raw JSON object matching this exact VlmConsistencyVerdict schema (no markdown fences):',
   '{',
-  '  "passed": <boolean (true ONLY if labels_match && angles_and_geometry_match && stereocenters_match && !has_visual_overlap)>,',
+  '  "passed": <boolean (true ONLY if labels_match && angles_and_geometry_match && stereocenters_match && !has_visual_overlap && !leaks_answer)>,',
   '  "labels_match": <boolean>,',
   '  "angles_and_geometry_match": <boolean>,',
   '  "stereocenters_match": <boolean (true when no stereocenters apply or all depicted stereocenters match)>,',
   '  "has_visual_overlap": <boolean (false when all labels and geometry are clearly legible without overlap)>,',
+  '  "leaks_answer": <boolean (MUST be true — and passed MUST be false — if the diagram reveals a target product, intermediate being asked for, answer molecule, or reaction scheme showing the answer asked in the stem)>,',
   '  "critique": "<non-empty diagnostic summary>",',
-  '  "issues": ["<non-empty description of each mismatch or overlap>"]',
+  '  "issues": ["<non-empty description of each mismatch, overlap, or answer leak>"]',
   '}',
 ].join('\n');
 
@@ -671,7 +680,7 @@ export function createGeminiProviders(
         role: 'generator',
         stage: 'stage2_code_model',
         systemInstruction: [
-          'You are an IIT-JEE Advanced problem architect. Build a rigorous, self-contained SymPy or RDKit verification script BEFORE writing problem prose. Never reference or imitate any raw PYQ wording. Declare all physical constants and finite numerical tolerances explicitly.',
+          'You are an IIT-JEE Advanced problem architect. Build a rigorous, self-contained SymPy or RDKit verification script BEFORE writing problem prose. Never reference or imitate any raw PYQ wording. Declare all physical constants and finite numerical tolerances explicitly. For organic_chem, verify ALL reactant and product SMILES in RDKit, but put ONLY starting-material/stem SMILES in stem_smiles (or mark them role="reactant"); NEVER put target products or answer SMILES in stem_smiles.',
           '',
           VERIFICATION_MODEL_SPEC_CONTRACT,
         ].join('\n'),
@@ -725,7 +734,7 @@ export function createGeminiProviders(
         role: 'repair',
         stage: `stage4_repair_attempt_${input.attempt}`,
         systemInstruction: [
-          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, structural LaTeX errors, similarity failure, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance. When repairing stage4_structural LaTeX errors, never nest single $ inside $$...$$ and always pair every \\left with \\right (or \\right.). When repairing stage4_similarity failures, replace the underlying physical/chemical scenario with a genuinely distinct setup instead of light paraphrasing. Always escape every backslash as \\\\ in JSON strings.',
+          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, structural LaTeX errors, similarity failure, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance. If repairing a VLM answer-leak rejection (organic_chem), remove all target products/answers from stem_smiles / role="reactant" (use role="product" or set render_svg=false) and set diagram_source=null if no stem-only diagram remains. When repairing stage4_structural LaTeX errors, never nest single $ inside $$...$$ and always pair every \\left with \\right (or \\right.). When repairing stage4_similarity failures, replace the underlying physical/chemical scenario with a genuinely distinct setup instead of light paraphrasing. Always escape every backslash as \\\\ in JSON strings.',
           '',
           REPAIR_DRAFT_PAYLOAD_CONTRACT,
         ].join('\n'),
@@ -787,7 +796,7 @@ export function createGeminiProviders(
         role: 'vlm',
         stage: 'stage3_vlm_consistency',
         systemInstruction: [
-          'Inspect the rendered diagram alongside the JEE Advanced problem text. Verify that all labels, angles, circuit elements, and stereocenters match the text without visual overlap or hallucinated details.',
+          'Inspect the rendered diagram alongside the JEE Advanced problem text. Verify that all labels, angles, circuit elements, and stereocenters match the text without visual overlap or hallucinated details. CRITICAL ANSWER-LEAK CHECK (especially for Organic Chemistry / Chemistry): if the diagram depicts the target product, answer molecule, or a reaction scheme revealing the product being asked for in the question stem (e.g., product P/Q or an answer option), you MUST REJECT IT (set "leaks_answer": true, "passed": false, and explain the leaked product in "critique" and "issues").',
           '',
           VLM_CONSISTENCY_CONTRACT,
         ].join('\n'),

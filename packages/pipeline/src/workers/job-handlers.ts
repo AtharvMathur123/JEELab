@@ -41,7 +41,10 @@ import { verifyRagDraftFacts } from '../stage2/rag-fact-worker.js';
 import {
   MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
   assertRdkitSandboxResultValid,
+  buildRdkitSandboxInputFromPayload,
   executeRdkitModelVerificationAndWrapProse,
+  extractDesignatedStemSmiles,
+  resolveStemOnlyRdkitDiagramSvg,
 } from '../stage2/rdkit-worker.js';
 import { executeSympyModelVerificationAndWrapProse } from '../stage2/sympy-worker.js';
 import type {
@@ -417,15 +420,18 @@ function deriveDiagramSpecsFromModel(
     !rdkitSpec &&
     composition.verification_route === 'rdkit' &&
     !draft.diagram_source &&
-    modelSpec?.rdkit_payload?.render_svg &&
-    modelSpec.rdkit_payload.smiles
+    modelSpec?.rdkit_payload?.render_svg
   ) {
-    rdkitSpec = {
-      kind: modelSpec.rdkit_payload.reaction_smarts ? 'reaction' : 'molecule',
-      smiles: modelSpec.rdkit_payload.smiles,
-      reaction_smarts: modelSpec.rdkit_payload.reaction_smarts,
-      include_cip_labels: true,
-    };
+    const designatedStem = extractDesignatedStemSmiles(modelSpec.rdkit_payload);
+    if (designatedStem.length > 0) {
+      rdkitSpec = {
+        kind: 'molecule',
+        stem_smiles: designatedStem,
+        stem_only_svg: true,
+        ...(designatedStem.length === 1 ? { smiles: designatedStem[0] } : {}),
+        include_cip_labels: true,
+      };
+    }
   }
 
   return { diagramPrimitives, rdkitSpec };
@@ -1390,24 +1396,21 @@ export function createPipelineJobHandlers(
                 const executeRdkit =
                   deps.sandboxExecutors?.runRdkitSandbox ?? runRdkitSandbox;
                 const rdkitPayload = state.modelSpec?.rdkit_payload;
-                const rdkitInput: RdkitSandboxInput =
+                const usesModelPayload = Boolean(
                   rdkitPayload &&
-                  verifiedDraft.verification_script === state.modelSpec?.verification_script
-                    ? {
-                        question_type: verifiedDraft.question_type,
-                        smiles: rdkitPayload.smiles,
-                        molecules: rdkitPayload.molecules,
-                        reaction_smarts: rdkitPayload.reaction_smarts,
-                        steps: rdkitPayload.steps,
-                        options_smiles: rdkitPayload.options_smiles,
-                        correct_answer_smiles: rdkitPayload.correct_answer_smiles,
-                        render_svg: rdkitPayload.render_svg ?? true,
-                        max_recursive_iterations: MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
-                        strict_cip: true,
-                      }
+                  verifiedDraft.verification_script === state.modelSpec?.verification_script,
+                );
+                const rdkitInput: RdkitSandboxInput =
+                  usesModelPayload && rdkitPayload
+                    ? buildRdkitSandboxInputFromPayload(
+                        verifiedDraft.question_type,
+                        rdkitPayload,
+                        MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+                      )
                     : {
                         script: verifiedDraft.verification_script,
                         question_type: verifiedDraft.question_type,
+                        stem_only_svg: true,
                         max_recursive_iterations: MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
                         strict_cip: true,
                       };
@@ -1427,13 +1430,14 @@ export function createPipelineJobHandlers(
                   sbx,
                   MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
                 );
-                const renderedSvg = sbx.diagram_svg ?? sbx.reaction_svg ?? null;
-                if (renderedSvg && !verifiedDraft.diagram_source) {
-                  verifiedDraft = {
-                    ...verifiedDraft,
-                    diagram_source: renderedSvg,
-                  };
-                }
+                const renderedSvg = resolveStemOnlyRdkitDiagramSvg(
+                  usesModelPayload ? rdkitPayload : undefined,
+                  sbx,
+                );
+                verifiedDraft = {
+                  ...verifiedDraft,
+                  diagram_source: renderedSvg,
+                };
                 const subjectLog = ValidationGateLogSchema.parse({
                   question_id: questionId,
                   gate_name: 'subject_verifier',

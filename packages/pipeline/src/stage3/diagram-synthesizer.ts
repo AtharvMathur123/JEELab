@@ -2,6 +2,7 @@ import { SubBranchSchema, type SubBranch } from '@jeelab/shared';
 import {
   runRdkitSandbox,
   runSympySandbox,
+  type RdkitMoleculeEntry,
   type RdkitSandboxInput,
   type SandboxExecutionOptions,
 } from '@jeelab/sandbox-orchestrator';
@@ -39,7 +40,9 @@ export interface SympyDiagramPrimitivesSpec {
 export interface RdkitDiagramSpec {
   kind: 'molecule' | 'reaction';
   smiles?: string;
-  molecules?: string[] | Record<string, string>;
+  stem_smiles?: string[];
+  stem_only_svg?: boolean;
+  molecules?: RdkitMoleculeEntry[] | Record<string, RdkitMoleculeEntry>;
   reaction_smarts?: string;
   reactants?: string[];
   products?: string[];
@@ -189,10 +192,29 @@ function buildRdkitDiagramInput(spec: RdkitDiagramSpec): RdkitSandboxInput {
     );
   }
 
+  if (spec.stem_only_svg && spec.kind === 'reaction') {
+    throw new DiagramSynthesisError(
+      'Reaction scheme rendering is forbidden when stem_only_svg=true (must only render stem/reactant structures)',
+      'rdkit_svg',
+    );
+  }
+
+  if (spec.stem_smiles !== undefined && spec.kind === 'molecule') {
+    return {
+      stem_smiles: spec.stem_smiles,
+      molecules: spec.molecules,
+      render_svg: spec.stem_smiles.length > 0,
+      stem_only_svg: true,
+      max_recursive_iterations: cap,
+      strict_cip: true,
+    };
+  }
+
   if (spec.molecules !== undefined && spec.smiles === undefined && spec.kind === 'molecule') {
     return {
       molecules: spec.molecules,
       render_svg: true,
+      stem_only_svg: spec.stem_only_svg,
       max_recursive_iterations: cap,
       strict_cip: true,
     };
@@ -221,6 +243,7 @@ function buildRdkitDiagramInput(spec: RdkitDiagramSpec): RdkitSandboxInput {
 
   return {
     smiles: spec.smiles,
+    stem_smiles: spec.stem_smiles,
     molecules: spec.molecules,
     reaction_smarts: spec.reaction_smarts,
     reactants: spec.reactants,
@@ -228,6 +251,7 @@ function buildRdkitDiagramInput(spec: RdkitDiagramSpec): RdkitSandboxInput {
     agents: spec.agents,
     steps: spec.steps,
     render_svg: true,
+    stem_only_svg: spec.stem_only_svg,
     render: renderSpec,
     max_recursive_iterations: cap,
     strict_cip: true,
@@ -255,6 +279,20 @@ export async function synthesizeDiagram(
       );
     }
 
+    if (
+      input.rdkitSpec.stem_smiles !== undefined &&
+      input.rdkitSpec.stem_smiles.length === 0 &&
+      input.rdkitSpec.kind === 'molecule'
+    ) {
+      return {
+        hasDiagram: false,
+        generatorKind: 'none',
+        diagramSvg: null,
+        sanitized: true,
+        sandboxContainerName: null,
+      };
+    }
+
     const rdkitInput = buildRdkitDiagramInput(input.rdkitSpec);
     const executeRdkit = input.runRdkitSandbox ?? runRdkitSandbox;
     const sandboxRes = await executeRdkit(rdkitInput, input.sandboxOptions);
@@ -267,12 +305,23 @@ export async function synthesizeDiagram(
       );
     }
 
-    const rawSvg =
-      sandboxRes.diagram_svg ??
-      sandboxRes.reaction_svg ??
-      extractFirstMoleculeSvg(sandboxRes.molecule_svgs);
+    const rawSvg = input.rdkitSpec.stem_only_svg
+      ? sandboxRes.diagram_svg ?? null
+      : sandboxRes.diagram_svg ??
+        sandboxRes.reaction_svg ??
+        extractFirstMoleculeSvg(sandboxRes.molecule_svgs);
 
     if (!rawSvg) {
+      if (input.rdkitSpec.stem_only_svg) {
+        return {
+          hasDiagram: false,
+          generatorKind: 'none',
+          diagramSvg: null,
+          sanitized: true,
+          sandboxContainerName: sandboxRes.containerName,
+          cipMaxRecursiveIterations: sandboxRes.cip_max_recursive_iterations,
+        };
+      }
       throw new DiagramSynthesisError(
         'RDKit sandbox succeeded but emitted no SVG diagram',
         'rdkit_svg',

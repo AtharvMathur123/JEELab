@@ -265,4 +265,73 @@ describe('Task 3.6: Stage 3 Programmatic Diagram Synthesis & VLM Consistency Gat
     expect(stage3.vlmGate.gateLog?.passed).toBe(true);
     expect(gateWriter.getLogs()).toHaveLength(1);
   });
+
+  it('rejects any organic chemistry diagram that leaks the target product (leaks_answer=true) and blocks stem_only reaction synthesis', async () => {
+    const questionId = randomUUID();
+    const draft = createMockQuestionDraft({
+      sub_branch: 'organic_chem',
+      subject: 'Chemistry',
+      verification_route: 'rdkit',
+      statement: 'When (S)-2-bromobutane reacts with fluoride via SN2, identify major product P.',
+      diagram_source: '<svg viewBox="0 0 400 260"><text x="20" y="40">Product P = (R)-2-fluorobutane</text></svg>',
+    });
+
+    const gateWriter = createInMemoryGateLogWriter();
+    const leakProviders = createMockProviders({
+      verifyDiagramConsistency: () => ({
+        passed: true, // Even if VLM sets passed=true, leaks_answer=true must force failure
+        labels_match: true,
+        angles_and_geometry_match: true,
+        stereocenters_match: true,
+        has_visual_overlap: false,
+        leaks_answer: true,
+        critique: 'Diagram reveals target product P ((R)-2-fluorobutane) asked for in the stem.',
+        issues: ['Target product structure P is rendered in diagram_source'],
+      }),
+    });
+
+    const leakRes = await runVlmConsistencyGate({
+      questionId,
+      draft,
+      providers: leakProviders,
+      gateLogWriter: gateWriter,
+    });
+
+    expect(leakRes.passed).toBe(false);
+    expect(leakRes.vlmVerified).toBe(false);
+    expect(leakRes.routeToRepair).toBe(true);
+    expect(leakRes.verdict?.leaks_answer).toBe(true);
+    expect(leakRes.gateLog?.passed).toBe(false);
+    expect(leakRes.gateLog?.details).toMatchObject({ leaks_answer: true });
+    expect(() => assertVlmGatePassed(leakRes)).toThrow(VlmConsistencyGateError);
+
+    // Stage 3 synthesizeDiagram must reject kind='reaction' when stem_only_svg=true
+    await expect(
+      synthesizeDiagram({
+        questionId,
+        sub_branch: 'organic_chem',
+        rdkitSpec: {
+          kind: 'reaction',
+          reaction_smarts: '[C:1][Br:2]>>[C:1][F:2]',
+          reactants: ['CC[C@H](Br)C'],
+          stem_only_svg: true,
+        },
+        runRdkitSandbox,
+      }),
+    ).rejects.toBeInstanceOf(DiagramSynthesisError);
+
+    // Empty stem_smiles yields no diagram (diagramSvg: null)
+    const emptyStem = await synthesizeDiagram({
+      questionId,
+      sub_branch: 'organic_chem',
+      rdkitSpec: {
+        kind: 'molecule',
+        stem_smiles: [],
+        stem_only_svg: true,
+      },
+      runRdkitSandbox,
+    });
+    expect(emptyStem.hasDiagram).toBe(false);
+    expect(emptyStem.diagramSvg).toBeNull();
+  });
 });
