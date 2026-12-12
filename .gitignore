@@ -27,3 +27,4 @@ __pycache__/
 # OS / Editor
 .DS_Store
 *.log
+data/
