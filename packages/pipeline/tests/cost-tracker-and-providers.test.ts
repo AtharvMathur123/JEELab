@@ -25,6 +25,10 @@ import {
   EMBEDDING_MODEL,
 } from '@jeelab/shared';
 import {
+  ANSWER_OPTION_KEYS,
+  MULTI_CORRECT_CARDINALITY_WEIGHTS,
+  MULTI_CORRECT_KEY_COMBINATIONS,
+  MULTI_CORRECT_SUBSETS_BY_SIZE,
   PermanentLlmError,
   QuestionBudgetExceededError,
   QuestionCostTracker,
@@ -37,8 +41,10 @@ import {
   repairInvalidJsonEscapes,
   requireGeminiApiKey,
   requireVertexConfig,
+  rollTargetAnswerLayout,
   supportsCustomTemperature,
   type GoogleGenAIClientLike,
+  type VerificationModelSpec,
 } from '../src/index.js';
 import { parseBackfillInorganicOptions } from '../src/cli/backfill-inorganic-embeddings.js';
 import {
@@ -1252,5 +1258,454 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(capturedInstructions[1]).toContain('Inspect the rendered diagram');
     expect(capturedInstructions[1]).toContain('leaks_answer');
     expect(capturedInstructions[1]).toContain('CRITICAL ANSWER-LEAK CHECK');
+  });
+
+  it('rolls weighted JEE multi_correct cardinalities (10/45/35/10), uniform keys across question types, and min-2 paragraph prompt instructions', async () => {
+    // 1. Uniform single_choice / match_list distribution
+    const singleHits = new Set<string>();
+    for (let i = 0; i < 4; i += 1) {
+      singleHits.add(
+        rollTargetAnswerLayout({
+          questionType: 'single_choice',
+          randomIndex: () => i,
+        }).targetCorrectKey!,
+      );
+      expect(
+        rollTargetAnswerLayout({
+          questionType: 'match_list',
+          randomIndex: () => i,
+        }).targetCorrectKey,
+      ).toBe(ANSWER_OPTION_KEYS[i]);
+    }
+    expect(singleHits).toEqual(new Set(['A', 'B', 'C', 'D']));
+
+    // 2. Weighted multi_correct cardinality table & exact bucket boundaries: 10% (size 1), 45% (size 2), 35% (size 3), 10% (size 4)
+    expect(
+      MULTI_CORRECT_CARDINALITY_WEIGHTS.reduce((sum, entry) => sum + entry.weight, 0),
+    ).toBe(100);
+    expect(MULTI_CORRECT_KEY_COMBINATIONS).toHaveLength(15);
+
+    const exactBucketSizes = new Map<number, number>([
+      [1, 0],
+      [2, 0],
+      [3, 0],
+      [4, 0],
+    ]);
+    for (let weightRoll = 0; weightRoll < 100; weightRoll += 1) {
+      let drawIdx = 0;
+      const layout = rollTargetAnswerLayout({
+        questionType: 'multi_correct',
+        randomIndex: () => (drawIdx++ === 0 ? weightRoll : 0),
+      });
+      const len = layout.targetCorrectKeys!.length;
+      exactBucketSizes.set(len, (exactBucketSizes.get(len) ?? 0) + 1);
+    }
+    expect(exactBucketSizes).toEqual(
+      new Map([
+        [1, 10],
+        [2, 45],
+        [3, 35],
+        [4, 10],
+      ]),
+    );
+
+    // Within every cardinality bucket, every key A-D has equal occurrence count
+    for (const [sizeStr, weightRollSample] of [
+      ['1', 0],
+      ['2', 10],
+      ['3', 55],
+      ['4', 90],
+    ] as const) {
+      const size = Number(sizeStr) as 1 | 2 | 3 | 4;
+      const subsets = MULTI_CORRECT_SUBSETS_BY_SIZE[size];
+      const counts = new Map<string, number>([
+        ['A', 0],
+        ['B', 0],
+        ['C', 0],
+        ['D', 0],
+      ]);
+      for (let subIdx = 0; subIdx < subsets.length; subIdx += 1) {
+        let drawIdx = 0;
+        const layout = rollTargetAnswerLayout({
+          questionType: 'multi_correct',
+          randomIndex: () => (drawIdx++ === 0 ? weightRollSample : subIdx),
+        });
+        expect(layout.targetCorrectKeys).toEqual(subsets[subIdx]);
+        for (const k of layout.targetCorrectKeys!) {
+          counts.set(k, (counts.get(k) ?? 0) + 1);
+        }
+      }
+      const uniqueCounts = new Set(counts.values());
+      expect(uniqueCounts.size).toBe(1);
+    }
+
+    // Empirical crypto.randomInt check across 4000 draws matches 10% / 45% / 35% / 10% with balanced A-D
+    const liveSizes = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    const liveKeyFreq = { A: 0, B: 0, C: 0, D: 0 };
+    const liveSingleCounts = new Set<string>();
+    const totalSamples = 4000;
+    for (let i = 0; i < totalSamples; i += 1) {
+      if (i < 200) {
+        liveSingleCounts.add(
+          rollTargetAnswerLayout({ questionType: 'single_choice' }).targetCorrectKey!,
+        );
+      }
+      const multi = rollTargetAnswerLayout({ questionType: 'multi_correct' }).targetCorrectKeys!;
+      const len = multi.length as 1 | 2 | 3 | 4;
+      liveSizes[len] += 1;
+      for (const k of multi) {
+        liveKeyFreq[k] += 1;
+      }
+    }
+    expect(liveSingleCounts).toEqual(new Set(['A', 'B', 'C', 'D']));
+    expect(liveSizes[1] / totalSamples).toBeGreaterThan(0.06);
+    expect(liveSizes[1] / totalSamples).toBeLessThan(0.14);
+    expect(liveSizes[2] / totalSamples).toBeGreaterThan(0.39);
+    expect(liveSizes[2] / totalSamples).toBeLessThan(0.51);
+    expect(liveSizes[3] / totalSamples).toBeGreaterThan(0.29);
+    expect(liveSizes[3] / totalSamples).toBeLessThan(0.41);
+    expect(liveSizes[4] / totalSamples).toBeGreaterThan(0.06);
+    expect(liveSizes[4] / totalSamples).toBeLessThan(0.14);
+    for (const k of ANSWER_OPTION_KEYS) {
+      const rate = liveKeyFreq[k] / totalSamples;
+      expect(rate).toBeGreaterThan(0.55);
+      expect(rate).toBeLessThan(0.67);
+    }
+
+    // Paragraph rolls a targetCorrectKey per single-choice sub-question, skipping numerical sub-questions
+    let paraStep = 0;
+    const paraLayout = rollTargetAnswerLayout({
+      questionType: 'paragraph',
+      modelSpec: {
+        options_preview: {
+          stem: 'Physical chemistry passage.',
+          sub_questions: [
+            { id: 'q1', prompt: 'Q1', question_type: 'single_choice' },
+            { id: 'q2', prompt: 'Q2', question_type: 'numerical' },
+            { id: 'q3', prompt: 'Q3', question_type: 'single_choice' },
+          ],
+        },
+        correct_answer_preview: { q1: 'A', q2: 4, q3: 'A' },
+      },
+      randomIndex: () => [2, 3][paraStep++]!, // 'C', 'D'
+    });
+    expect(paraLayout.targetSubQuestionKeys).toEqual({ q1: 'C', q3: 'D' });
+
+    // Numerical produces empty layout
+    expect(rollTargetAnswerLayout({ questionType: 'numerical' })).toEqual({});
+
+    // 3. Verify Gemini prose-wrap & RAG synthesis inject explicit instructions for all types + 1-key/4-key/min-2 paragraph
+    const capturedCalls: Array<{ systemInstruction: string; contents: Record<string, unknown> }> = [];
+    const compPhysicsSingle = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'single_choice',
+    });
+    const compMatchList = createMockIdeationComposition({
+      sub_branch: 'math',
+      question_type: 'match_list',
+    });
+    const compMulti = createMockIdeationComposition({
+      sub_branch: 'physical_chem',
+      question_type: 'multi_correct',
+    });
+    const compParagraph = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'paragraph',
+    });
+    const compNumerical = createMockIdeationComposition({
+      sub_branch: 'physics',
+      question_type: 'numerical',
+    });
+    const compInorganicMultiAll4 = createMockIdeationComposition({
+      sub_branch: 'inorganic_chem',
+      question_type: 'multi_correct',
+    });
+    const compInorganicMultiSingleKey = createMockIdeationComposition({
+      sub_branch: 'inorganic_chem',
+      question_type: 'multi_correct',
+    });
+    const compInorganicSingle = createMockIdeationComposition({
+      sub_branch: 'inorganic_chem',
+      question_type: 'single_choice',
+    });
+
+    const draftQueue = [
+      createMockQuestionDraft({
+        batch_id: compPhysicsSingle.batchId,
+        sub_branch: 'physics',
+        subject: 'Physics',
+        chapter: compPhysicsSingle.chapter,
+        question_type: 'single_choice',
+        correct_answer: 'C',
+      }),
+      createMockQuestionDraft({
+        batch_id: compMatchList.batchId,
+        sub_branch: 'math',
+        subject: 'Mathematics',
+        chapter: compMatchList.chapter,
+        question_type: 'match_list',
+        options: {
+          list_i: [{ key: 'P', text: '1' }, { key: 'Q', text: '2' }],
+          list_ii: [{ key: '1', text: '1' }, { key: '2', text: '2' }],
+          choices: [
+            { key: 'A', text: 'P-2' },
+            { key: 'B', text: 'P-1' },
+            { key: 'C', text: 'P-1, Q-1' },
+            { key: 'D', text: 'P-1, Q-2' },
+          ],
+        },
+        correct_answer: 'D',
+        declared_constants: {},
+      }),
+      createMockQuestionDraft({
+        batch_id: compMulti.batchId,
+        sub_branch: 'physical_chem',
+        subject: 'Chemistry',
+        chapter: compMulti.chapter,
+        question_type: 'multi_correct',
+        correct_answer: ['B', 'D'],
+      }),
+      createMockQuestionDraft({
+        batch_id: compParagraph.batchId,
+        sub_branch: 'physics',
+        subject: 'Physics',
+        chapter: compParagraph.chapter,
+        question_type: 'paragraph',
+        options: {
+          stem: 'Context stem.',
+          sub_questions: [
+            {
+              id: 'q1',
+              prompt: 'Pick one',
+              question_type: 'single_choice',
+              options: [
+                { key: 'A', text: 'A1' },
+                { key: 'B', text: 'B1' },
+                { key: 'C', text: 'C1' },
+                { key: 'D', text: 'D1' },
+              ],
+            },
+            {
+              id: 'q2',
+              prompt: 'Compute x',
+              question_type: 'numerical',
+              numerical_tolerance: { min: 1.9, max: 2.1 },
+            },
+            {
+              id: 'q3',
+              prompt: 'Pick next',
+              question_type: 'single_choice',
+              options: [
+                { key: 'A', text: 'A2' },
+                { key: 'B', text: 'B2' },
+                { key: 'C', text: 'C2' },
+                { key: 'D', text: 'D2' },
+              ],
+            },
+          ],
+        },
+        correct_answer: { q1: 'B', q2: 2, q3: 'C' },
+      }),
+      createMockQuestionDraft({
+        batch_id: compNumerical.batchId,
+        sub_branch: 'physics',
+        subject: 'Physics',
+        chapter: compNumerical.chapter,
+        question_type: 'numerical',
+        options: null,
+        correct_answer: 4,
+        numerical_tolerance: { min: 3.9, max: 4.1 },
+      }),
+      createMockQuestionDraft({
+        batch_id: compInorganicMultiAll4.batchId,
+        sub_branch: 'inorganic_chem',
+        subject: 'Chemistry',
+        chapter: compInorganicMultiAll4.chapter,
+        question_type: 'multi_correct',
+        verification_route: 'rag',
+        declared_constants: {},
+        correct_answer: ['A', 'B', 'C', 'D'],
+      }),
+      createMockQuestionDraft({
+        batch_id: compInorganicMultiSingleKey.batchId,
+        sub_branch: 'inorganic_chem',
+        subject: 'Chemistry',
+        chapter: compInorganicMultiSingleKey.chapter,
+        question_type: 'multi_correct',
+        verification_route: 'rag',
+        declared_constants: {},
+        correct_answer: ['C'],
+      }),
+      createMockQuestionDraft({
+        batch_id: compInorganicSingle.batchId,
+        sub_branch: 'inorganic_chem',
+        subject: 'Chemistry',
+        chapter: compInorganicSingle.chapter,
+        question_type: 'single_choice',
+        verification_route: 'rag',
+        declared_constants: {},
+        correct_answer: 'D',
+      }),
+    ];
+
+    let respIdx = 0;
+    const generateContentSpy = vi.fn(
+      async (params: { model: string; contents: unknown; config?: Record<string, unknown> }) => {
+        capturedCalls.push({
+          systemInstruction: String(params.config?.systemInstruction ?? ''),
+          contents: JSON.parse(String(params.contents)) as Record<string, unknown>,
+        });
+        return {
+          text: JSON.stringify(draftQueue[respIdx++]!),
+          usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50, totalTokenCount: 150 },
+        };
+      },
+    );
+
+    const makeSpec = (
+      comp: typeof compPhysicsSingle,
+      overrides: Partial<VerificationModelSpec> = {},
+    ): VerificationModelSpec => ({
+      verification_route: 'sympy',
+      question_type: comp.question_type,
+      sub_branch: comp.sub_branch,
+      chapter: comp.chapter,
+      verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+      declared_constants: comp.sub_branch === 'physics' ? { g: 10 } : {},
+      numerical_tolerance: comp.question_type === 'numerical' ? { min: 3.9, max: 4.1 } : null,
+      expected_sanity_checks: [],
+      correct_answer_preview: comp.question_type === 'numerical' ? 4 : 'A',
+      modeling_notes: 'Prompt injection test spec.',
+      ...overrides,
+    });
+
+    // Deterministic draws for weighted RNG:
+    // call 0 single_choice -> 2 ('C')
+    // call 2 multi_correct -> weight=20 (size 2), subset=4 (['B', 'D'])
+    // call 3 paragraph -> 1 ('B'), 2 ('C')
+    // call 5 RAG multi_correct -> weight=95 (size 4), subset=0 (['A', 'B', 'C', 'D'])
+    // call 6 RAG multi_correct -> weight=3 (size 1), subset=2 (['C'])
+    const fallbackIndices = [2, 20, 4, 1, 2, 95, 0, 3, 2];
+    let fallbackCursor = 0;
+    const providers = createGeminiProviders({
+      client: { models: { generateContent: generateContentSpy, embedContent: vi.fn() } },
+      randomIndex: () => fallbackIndices[fallbackCursor++]!,
+    });
+
+    // 0: wrapVerifiedProblemProse: single_choice (rolled -> 'C')
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: compPhysicsSingle,
+      modelSpec: makeSpec(compPhysicsSingle),
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+    });
+    // 1: wrapVerifiedProblemProse: match_list (explicit -> 'D')
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: compMatchList,
+      modelSpec: makeSpec(compMatchList, {
+        declared_constants: {},
+        options_preview: { A: '(1,2)', B: '(2,1)', C: '(1,1)', D: '(2,2)' },
+      }),
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+      targetCorrectKey: 'D',
+    });
+    // 2: wrapVerifiedProblemProse: multi_correct (rolled size 2 -> ['B', 'D'])
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: compMulti,
+      modelSpec: makeSpec(compMulti),
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+    });
+    // 3: wrapVerifiedProblemProse: paragraph (rolled -> q1:'B', q3:'C')
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: compParagraph,
+      modelSpec: makeSpec(compParagraph, {
+        options_preview: {
+          stem: 'Context stem.',
+          sub_questions: [
+            { id: 'q1', question_type: 'single_choice' },
+            { id: 'q2', question_type: 'numerical' },
+            { id: 'q3', question_type: 'single_choice' },
+          ],
+        },
+      }),
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+    });
+    // 4: wrapVerifiedProblemProse: numerical (no target layout)
+    await providers.generator.wrapVerifiedProblemProse({
+      composition: compNumerical,
+      modelSpec: makeSpec(compNumerical),
+      sandboxOutput: { ok: true },
+      diagramSvg: null,
+    });
+    // 5: generateRagQuestion: multi_correct (rolled size 4 -> ['A', 'B', 'C', 'D'])
+    await providers.generator.generateRagQuestion({
+      composition: compInorganicMultiAll4,
+    });
+    // 6: generateRagQuestion: multi_correct (rolled size 1 -> ['C'])
+    await providers.generator.generateRagQuestion({
+      composition: compInorganicMultiSingleKey,
+    });
+    // 7: generateRagQuestion: single_choice (explicit -> 'D')
+    await providers.generator.generateRagQuestion({
+      composition: compInorganicSingle,
+      targetCorrectKey: 'D',
+    });
+
+    expect(capturedCalls).toHaveLength(8);
+
+    // 0: single_choice -> C
+    expect(capturedCalls[0]!.systemInstruction).toContain('Target Answer Layout (single_choice)');
+    expect(capturedCalls[0]!.systemInstruction).toContain('targetCorrectKey="C"');
+    expect(capturedCalls[0]!.systemInstruction).toContain('Option C');
+    expect(capturedCalls[0]!.contents.targetCorrectKey).toBe('C');
+
+    // 1: match_list -> D
+    expect(capturedCalls[1]!.systemInstruction).toContain('Target Answer Layout (match_list)');
+    expect(capturedCalls[1]!.systemInstruction).toContain('targetCorrectKey="D"');
+    expect(capturedCalls[1]!.systemInstruction).toContain('Option D');
+    expect(capturedCalls[1]!.contents.targetCorrectKey).toBe('D');
+
+    // 2: multi_correct size 2 -> ['B', 'D']
+    expect(capturedCalls[2]!.systemInstruction).toContain('Target Answer Layout (multi_correct)');
+    expect(capturedCalls[2]!.systemInstruction).toContain('targetCorrectKeys=["B","D"]');
+    expect(capturedCalls[2]!.systemInstruction).toContain('B, D');
+    expect(capturedCalls[2]!.contents.targetCorrectKeys).toEqual(['B', 'D']);
+
+    // 3: paragraph -> q1:'B', q3:'C' + >= 2 distinct sub-questions requirement
+    expect(capturedCalls[3]!.systemInstruction).toContain('Target Answer Layout (paragraph)');
+    expect(capturedCalls[3]!.systemInstruction).toContain('AT LEAST 2 distinct sub-questions (q1 and q2');
+    expect(capturedCalls[3]!.systemInstruction).toContain('q1 -> targetCorrectKey="B"');
+    expect(capturedCalls[3]!.systemInstruction).toContain('q3 -> targetCorrectKey="C"');
+    expect(capturedCalls[3]!.systemInstruction).not.toContain('q2 -> targetCorrectKey');
+    expect(capturedCalls[3]!.systemInstruction).toContain('Paragraph Sub-Questions: When question_type="paragraph", options.sub_questions MUST contain at least 2 distinct sub-questions');
+    expect(capturedCalls[3]!.contents.targetSubQuestionKeys).toEqual({ q1: 'B', q3: 'C' });
+
+    // 4: numerical -> no layout requirement injected
+    expect(capturedCalls[4]!.systemInstruction).not.toContain('Target Answer Layout (');
+    expect(capturedCalls[4]!.contents.targetCorrectKey).toBeUndefined();
+    expect(capturedCalls[4]!.contents.targetCorrectKeys).toBeUndefined();
+
+    // 5: RAG synthesis multi_correct size 4 -> ['A', 'B', 'C', 'D']
+    expect(capturedCalls[5]!.systemInstruction).toContain('Target Answer Layout (multi_correct)');
+    expect(capturedCalls[5]!.systemInstruction).toContain('targetCorrectKeys=["A","B","C","D"]');
+    expect(capturedCalls[5]!.systemInstruction).toContain('ALL four statements');
+    expect(capturedCalls[5]!.systemInstruction).not.toContain('refute the remaining option');
+    expect(capturedCalls[5]!.contents.targetCorrectKeys).toEqual(['A', 'B', 'C', 'D']);
+
+    // 6: RAG synthesis multi_correct size 1 -> ['C']
+    expect(capturedCalls[6]!.systemInstruction).toContain('Target Answer Layout (multi_correct)');
+    expect(capturedCalls[6]!.systemInstruction).toContain('targetCorrectKeys=["C"]');
+    expect(capturedCalls[6]!.systemInstruction).toContain('1 correct option');
+    expect(capturedCalls[6]!.systemInstruction).toContain('remaining 3 options are false misconception-driven distractors');
+    expect(capturedCalls[6]!.systemInstruction).toContain('always an array of keys, even for 1 key');
+    expect(capturedCalls[6]!.contents.targetCorrectKeys).toEqual(['C']);
+
+    // 7: RAG synthesis single_choice -> 'D'
+    expect(capturedCalls[7]!.systemInstruction).toContain('Target Answer Layout (single_choice)');
+    expect(capturedCalls[7]!.systemInstruction).toContain('targetCorrectKey="D"');
+    expect(capturedCalls[7]!.contents.targetCorrectKey).toBe('D');
   });
 });

@@ -11,7 +11,11 @@ import {
   type ValidationGateLog,
 } from '@jeelab/shared';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
-import type { LlmResponseMetadata, PipelineProviders } from '../llm/provider.js';
+import {
+  rollTargetAnswerLayout,
+  type LlmResponseMetadata,
+  type PipelineProviders,
+} from '../llm/provider.js';
 import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
 export class RagFactCheckError extends Error {
@@ -196,9 +200,17 @@ export async function runRagFactWorker(
     );
   }
 
+  // Roll uniform target answer key(s) before RAG synthesis to avoid 'A' bias
+  const answerLayout = rollTargetAnswerLayout({
+    questionType: composition.question_type,
+  });
+
   // 1. Synthesize directly from retrieved NCERT / J.D. Lee chunks (skips Python sandbox)
   const genRes = await input.providers.generator.generateRagQuestion(
-    { composition },
+    {
+      composition,
+      ...answerLayout,
+    },
     {
       questionId: composition.questionId,
       batchId: composition.batchId,

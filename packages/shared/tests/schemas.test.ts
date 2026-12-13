@@ -584,9 +584,16 @@ describe('Ideation, validation, API DTO, and telemetry schemas', () => {
             ],
             numerical_tolerance: null,
           },
+          {
+            id: 'q2',
+            prompt: 'Compute ratio.',
+            question_type: 'numerical',
+            options: null,
+            numerical_tolerance: { min: 0.99, max: 1.01 },
+          },
         ],
       },
-      correct_answer: { q1: 'A' },
+      correct_answer: { q1: 'A', q2: 1 },
       numerical_tolerance: null,
       solution: 'Step 1.',
       solution_steps: [
@@ -609,6 +616,25 @@ describe('Ideation, validation, API DTO, and telemetry schemas', () => {
     });
     expect(paragraphDraft.solution_steps[0]!.latex).toBeUndefined();
     expect(paragraphDraft.question_type).toBe('paragraph');
+    expect(paragraphDraft.options).toMatchObject({ sub_questions: [{ id: 'q1' }, { id: 'q2' }] });
+
+    // ParagraphOptionsSchema must reject paragraph questions with fewer than 2 sub-questions
+    expect(() =>
+      ParagraphOptionsSchema.parse({
+        stem: 'Single sub-question passage should fail.',
+        sub_questions: [
+          {
+            id: 'q1',
+            prompt: 'Only one question',
+            question_type: 'single_choice',
+            options: [
+              { key: 'A', text: 'Opt A' },
+              { key: 'B', text: 'Opt B' },
+            ],
+          },
+        ],
+      }),
+    ).toThrow();
 
     expect(() =>
       QuestionOptionItemSchema.parse({

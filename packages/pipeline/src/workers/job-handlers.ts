@@ -28,9 +28,10 @@ import {
   QuestionBudgetExceededError,
   QuestionCostTracker,
 } from '../llm/cost-tracker.js';
-import type {
-  PipelineProviders,
-  VerificationModelSpec,
+import {
+  rollTargetAnswerLayout,
+  type PipelineProviders,
+  type VerificationModelSpec,
 } from '../llm/provider.js';
 import {
   sampleIdeationComposition,
@@ -739,8 +740,14 @@ export function createPipelineJobHandlers(
 
       try {
         if (composition.verification_route === 'rag') {
+          const answerLayout = rollTargetAnswerLayout({
+            questionType: composition.question_type,
+          });
           const genRes = await deps.providers.generator.generateRagQuestion(
-            { composition },
+            {
+              composition,
+              ...answerLayout,
+            },
             {
               questionId,
               batchId,

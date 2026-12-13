@@ -6,6 +6,7 @@ import {
   type SympySandboxExecutionResult,
 } from '@jeelab/sandbox-orchestrator';
 import { QuestionCostTracker } from '../src/llm/cost-tracker.js';
+import type { GenerateRagQuestionInput, WrapProseInput } from '../src/llm/provider.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
 import { RagFactCheckError, runRagFactWorker } from '../src/stage2/rag-fact-worker.js';
 import { RdkitVerificationError, runRdkitWorker } from '../src/stage2/rdkit-worker.js';
@@ -810,6 +811,125 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
           providers: unretrievedChunkProviders,
         }),
       ).rejects.toThrow(/unretrieved chunk IDs/i);
+    });
+  });
+
+  describe('Target Answer Layout Rolling Across Stage 2 Workers', () => {
+    it('passes rolled targetCorrectKey / targetCorrectKeys / targetSubQuestionKeys from sympyWorker, rdkitWorker, and ragFactWorker into prose wrap and RAG synthesis', async () => {
+      const capturedWrapInputs: WrapProseInput[] = [];
+      const capturedRagInputs: GenerateRagQuestionInput[] = [];
+
+      const passingSympyMock = vi.fn(
+        async (input): Promise<SympySandboxExecutionResult> => ({
+          ok: true,
+          status: 'passed',
+          question_type: input.question_type ?? 'single_choice',
+          stdout: '',
+          stderr: '',
+          duration_ms: 5,
+          diagram_svg: null,
+          distractors_verified: true,
+          constants_verified: true,
+          tolerance_verified: true,
+          sanity_verified: true,
+          declared_constants: (input.declared_constants ?? {}) as Record<string, number>,
+          numerical_tolerance: null,
+          containerName: 'jeelab-sympy-layout-mock',
+          image: 'jeelab-sympy-sandbox',
+          exitCode: 0,
+          timedOut: false,
+          oomKilled: false,
+          orchestratorDurationMs: 8,
+        }),
+      );
+
+      const passingRdkitMock = vi.fn(async (): Promise<RdkitSandboxExecutionResult> => ({
+        ok: true,
+        status: 'passed',
+        cip_max_recursive_iterations: 100,
+        question_type: 'single_choice',
+        stdout: '',
+        stderr: '',
+        duration_ms: 5,
+        distractors_verified: true,
+        diagram_svg: '<svg viewBox="0 0 100 100"></svg>',
+        containerName: 'jeelab-rdkit-layout-mock',
+        image: 'jeelab-rdkit-sandbox',
+        exitCode: 0,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 8,
+      }));
+
+      const baseProviders = createMockProviders();
+      const spyProviders = {
+        ...baseProviders,
+        generator: {
+          ...baseProviders.generator,
+          wrapVerifiedProblemProse: vi.fn(async (input: WrapProseInput, ctx) => {
+            capturedWrapInputs.push(input);
+            const wrapped = await baseProviders.generator.wrapVerifiedProblemProse(input, ctx);
+            return {
+              ...wrapped,
+              data: {
+                ...wrapped.data,
+                declared_constants: input.modelSpec.declared_constants,
+              },
+            };
+          }),
+          generateRagQuestion: vi.fn(async (input: GenerateRagQuestionInput, ctx) => {
+            capturedRagInputs.push(input);
+            return baseProviders.generator.generateRagQuestion(input, ctx);
+          }),
+        },
+      };
+
+      // SymPy: single_choice, match_list, multi_correct, paragraph
+      await runSympyWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'physics', question_type: 'single_choice' }),
+        providers: spyProviders,
+        runSympySandbox: passingSympyMock,
+      });
+      await runSympyWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'math', question_type: 'match_list' }),
+        providers: spyProviders,
+        runSympySandbox: passingSympyMock,
+      });
+      await runSympyWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'physical_chem', question_type: 'multi_correct' }),
+        providers: spyProviders,
+        runSympySandbox: passingSympyMock,
+      });
+      await runSympyWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'physics', question_type: 'paragraph' }),
+        providers: spyProviders,
+        runSympySandbox: passingSympyMock,
+      });
+
+      // RDKit: organic_chem single_choice
+      await runRdkitWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'organic_chem', question_type: 'single_choice' }),
+        providers: spyProviders,
+        runRdkitSandbox: passingRdkitMock,
+      });
+
+      // RAG: inorganic_chem multi_correct
+      await runRagFactWorker({
+        composition: createMockIdeationComposition({ sub_branch: 'inorganic_chem', question_type: 'multi_correct' }),
+        providers: spyProviders,
+      });
+
+      expect(capturedWrapInputs).toHaveLength(5);
+      expect(['A', 'B', 'C', 'D']).toContain(capturedWrapInputs[0]!.targetCorrectKey);
+      expect(['A', 'B', 'C', 'D']).toContain(capturedWrapInputs[1]!.targetCorrectKey);
+      expect(capturedWrapInputs[2]!.targetCorrectKeys!.length).toBeGreaterThanOrEqual(1);
+      expect(capturedWrapInputs[2]!.targetCorrectKeys!.length).toBeLessThanOrEqual(4);
+      expect(Object.keys(capturedWrapInputs[3]!.targetSubQuestionKeys!).length).toBeGreaterThanOrEqual(2);
+      expect(['A', 'B', 'C', 'D']).toContain(capturedWrapInputs[4]!.targetCorrectKey);
+
+      expect(capturedRagInputs).toHaveLength(1);
+      expect(capturedRagInputs[0]!.targetCorrectKeys!.length).toBeGreaterThanOrEqual(1);
+      expect(capturedRagInputs[0]!.targetCorrectKeys!.length).toBeLessThanOrEqual(4);
     });
   });
 });

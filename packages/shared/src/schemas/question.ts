@@ -80,7 +80,7 @@ export type ParagraphSubQuestion = z.infer<typeof ParagraphSubQuestionSchema>;
 
 export const ParagraphOptionsSchema = z.object({
   stem: z.string().trim().min(1),
-  sub_questions: z.array(ParagraphSubQuestionSchema).min(1),
+  sub_questions: z.array(ParagraphSubQuestionSchema).min(2),
 });
 export type ParagraphOptions = z.infer<typeof ParagraphOptionsSchema>;
 

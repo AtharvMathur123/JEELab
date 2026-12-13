@@ -16,10 +16,11 @@ import {
   type SympySandboxInput,
 } from '@jeelab/sandbox-orchestrator';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
-import type {
-  LlmResponseMetadata,
-  PipelineProviders,
-  VerificationModelSpec,
+import {
+  rollTargetAnswerLayout,
+  type LlmResponseMetadata,
+  type PipelineProviders,
+  type VerificationModelSpec,
 } from '../llm/provider.js';
 import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
@@ -358,6 +359,12 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     });
   }
 
+  // Roll uniform target answer key(s) so prose options are not biased toward 'A'
+  const answerLayout = rollTargetAnswerLayout({
+    questionType: modelSpec.question_type,
+    modelSpec,
+  });
+
   // Prose wrapping ONLY after sandbox passes with verified distractors, constants & tolerance
   const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
     {
@@ -365,6 +372,7 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
       modelSpec,
       sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
       diagramSvg: rawSandboxResult.diagram_svg ?? null,
+      ...answerLayout,
     },
     {
       questionId: composition.questionId,

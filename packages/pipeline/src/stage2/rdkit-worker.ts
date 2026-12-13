@@ -18,10 +18,11 @@ import {
   type SandboxExecutionOptions,
 } from '@jeelab/sandbox-orchestrator';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
-import type {
-  LlmResponseMetadata,
-  PipelineProviders,
-  VerificationModelSpec,
+import {
+  rollTargetAnswerLayout,
+  type LlmResponseMetadata,
+  type PipelineProviders,
+  type VerificationModelSpec,
 } from '../llm/provider.js';
 import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
@@ -286,6 +287,12 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     rawSandboxResult,
   );
 
+  // Roll uniform target answer key(s) so prose options are not biased toward 'A'
+  const answerLayout = rollTargetAnswerLayout({
+    questionType: modelSpec.question_type,
+    modelSpec,
+  });
+
   // Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
   const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
     {
@@ -293,6 +300,7 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
       modelSpec,
       sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
       diagramSvg: renderedSvg,
+      ...answerLayout,
     },
     {
       questionId: composition.questionId,

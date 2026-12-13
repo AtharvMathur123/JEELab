@@ -14,6 +14,7 @@ import {
   SyllabusQualityGateResultSchema,
   VlmConsistencyVerdictSchema,
   type QuestionDraft,
+  type QuestionType,
 } from '@jeelab/shared';
 import { RdkitMoleculeEntrySchema } from '@jeelab/sandbox-orchestrator';
 import {
@@ -32,6 +33,7 @@ import {
 import {
   PermanentLlmError,
   TransientLlmError,
+  rollTargetAnswerLayout,
   type BlindSolveInput,
   type EmbeddingProvider,
   type EmbeddingResponse,
@@ -48,6 +50,7 @@ import {
   type RepairedDraftPayload,
   type SolutionConsistencyInput,
   type SolverLlmProvider,
+  type TargetAnswerLayout,
   type VerificationModelSpec,
   type VlmLlmProvider,
   type VlmVerifyInput,
@@ -109,6 +112,7 @@ export interface CreateGeminiProvidersOptions {
   client?: GoogleGenAIClientLike;
   models?: Partial<GeminiModelsConfig>;
   requireDistinctSolverModels?: boolean;
+  randomIndex?: (exclusiveMax: number) => number;
 }
 
 function nullToUndefined(value: unknown): unknown {
@@ -405,6 +409,89 @@ function rasterizeSvgToPngBase64(diagramSvg: string): string {
   }
 }
 
+function resolveTargetAnswerLayout(
+  questionType: QuestionType,
+  explicit: TargetAnswerLayout,
+  modelSpec?: Pick<VerificationModelSpec, 'options_preview' | 'correct_answer_preview'>,
+  randomIndex?: (exclusiveMax: number) => number,
+): TargetAnswerLayout {
+  const hasExplicitSingle = explicit.targetCorrectKey !== undefined;
+  const hasExplicitMulti =
+    explicit.targetCorrectKeys !== undefined && explicit.targetCorrectKeys.length > 0;
+  const hasExplicitSub =
+    explicit.targetSubQuestionKeys !== undefined &&
+    Object.keys(explicit.targetSubQuestionKeys).length > 0;
+
+  if (hasExplicitSingle || hasExplicitMulti || hasExplicitSub) {
+    return {
+      ...(explicit.targetCorrectKey !== undefined
+        ? { targetCorrectKey: explicit.targetCorrectKey }
+        : {}),
+      ...(explicit.targetCorrectKeys !== undefined
+        ? { targetCorrectKeys: [...explicit.targetCorrectKeys] }
+        : {}),
+      ...(explicit.targetSubQuestionKeys !== undefined
+        ? { targetSubQuestionKeys: { ...explicit.targetSubQuestionKeys } }
+        : {}),
+    };
+  }
+
+  return rollTargetAnswerLayout({
+    questionType,
+    modelSpec,
+    randomIndex,
+  });
+}
+
+function buildTargetAnswerLayoutInstruction(
+  questionType: QuestionType,
+  layout: TargetAnswerLayout,
+): string | null {
+  if (questionType === 'numerical') {
+    return null;
+  }
+
+  if (
+    (questionType === 'single_choice' || questionType === 'match_list') &&
+    layout.targetCorrectKey
+  ) {
+    const key = layout.targetCorrectKey;
+    if (questionType === 'match_list') {
+      return `Target Answer Layout (match_list): Assign targetCorrectKey="${key}". When using A-D choice options in options.choices, you MUST place the verified correct List-I to List-II pairing at key "${key}" (set correct_answer="${key}") and place incorrect pairings at the remaining keys. Write "solution" and "solution_steps" to consistently conclude and reference Option ${key}.`;
+    }
+    return `Target Answer Layout (single_choice): Populate options A, B, C, D and you MUST place the verified correct answer at targetCorrectKey="${key}" (set correct_answer="${key}"), placing misconception-driven distractors at the remaining 3 keys. Write "solution" and "solution_steps" so all option references conclude at Option ${key}.`;
+  }
+
+  if (
+    questionType === 'multi_correct' &&
+    layout.targetCorrectKeys &&
+    layout.targetCorrectKeys.length > 0
+  ) {
+    const keysJson = JSON.stringify(layout.targetCorrectKeys);
+    const keysList = layout.targetCorrectKeys.join(', ');
+    if (layout.targetCorrectKeys.length === 4) {
+      return `Target Answer Layout (multi_correct): Populate options A, B, C, D such that ALL four statements in targetCorrectKeys=${keysJson} (all 4 options) are correct, and set correct_answer=${keysJson}. Write "solution" and "solution_steps" to rigorously prove every option (${keysList}) true and conclude with options ${keysList}.`;
+    }
+    const trueCount = layout.targetCorrectKeys.length;
+    const falseCount = 4 - trueCount;
+    return `Target Answer Layout (multi_correct): Populate options A, B, C, D such that ONLY targetCorrectKeys=${keysJson} (${trueCount} correct option${trueCount === 1 ? '' : 's'}) ${trueCount === 1 ? 'is a true statement' : 'are true statements'} and the remaining ${falseCount} option${falseCount === 1 ? '' : 's'} ${falseCount === 1 ? 'is a false misconception-driven distractor' : 'are false misconception-driven distractors'}, and set correct_answer=${keysJson} (always an array of keys, even for 1 key). Write "solution" and "solution_steps" to prove each key in ${keysList} true, explicitly refute the remaining option(s), and conclude with options ${keysList}.`;
+  }
+
+  if (
+    questionType === 'paragraph' &&
+    layout.targetSubQuestionKeys &&
+    Object.keys(layout.targetSubQuestionKeys).length > 0
+  ) {
+    const pairs = Object.entries(layout.targetSubQuestionKeys)
+      .map(([subId, k]) => `${subId} -> targetCorrectKey="${k}"`)
+      .join(', ');
+    const subJson = JSON.stringify(layout.targetSubQuestionKeys);
+    return `Target Answer Layout (paragraph): Populate AT LEAST 2 distinct sub-questions (q1 and q2, plus optional q3+) built from the same passage in options.sub_questions. For each single-choice sub-question, place the verified correct option at its assigned targetCorrectKey: ${pairs} (targetSubQuestionKeys=${subJson}), placing distractors at the remaining keys A-D and setting correct_answer[<sub_id>] = <assigned_key>. Write "solution" and "solution_steps" to reference those exact option keys for every single-choice sub-question.`;
+  }
+
+  return null;
+}
+
 const VERIFICATION_MODEL_SPEC_CONTRACT = [
   'Return ONLY a raw JSON object matching this exact schema (no markdown fences, no extra keys):',
   '{',
@@ -426,7 +513,7 @@ const VERIFICATION_MODEL_SPEC_CONTRACT = [
   '- Match verification_route, question_type, sub_branch, and chapter from the input composition.',
   '- For sympy: script must import sympy as sp and assign RESULT = {"correct_answer": ..., "correct_answer_expr": ..., "constants_used": {...}, "sanity_checks": [{"name": "...", "expr": ..., "condition": "> 0" | ">= 0" | "< 0" | "<= 0" | "!= 0" | "real" | "finite" | "probability"}]}.',
   '- For numerical: numerical_tolerance MUST be {"min": <number>, "max": <number>} with min < correct_answer_preview < max and min < max, omit options_preview, and match RESULT["numerical_tolerance"].',
-  '- For ANY non-numerical sympy question_type (single_choice, multi_correct, match_list, paragraph): numerical_tolerance MUST be null, and you MUST populate non-null options_preview AND matching RESULT["options"] using pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct.',
+  '- For ANY non-numerical sympy question_type (single_choice, multi_correct, match_list, paragraph): numerical_tolerance MUST be null, and you MUST populate non-null options_preview AND matching RESULT["options"] using pure SymPy expressions (NO LaTeX \\, $, {, }) with all options algebraically distinct. When question_type="paragraph", design at least 2 distinct sub-questions (q1 and q2) built from the same shared passage.',
   '- Example single_choice/multi_correct: "options_preview": {"A": "2*g*h", "B": "g*h", "C": "g*h/2", "D": "4*g*h"}, "correct_answer_preview": "A" (or ["A", "C"] for multi_correct).',
   '- Example match_list: "options_preview": {"A": "(1, 2, 3, 4)", "B": "(2, 1, 4, 3)", "C": "(3, 4, 1, 2)", "D": "(4, 3, 2, 1)"}, "correct_answer_preview": "A" (or {"left": {"P": "m*g", "Q": "2*m*g"}, "right": {"1": "m*g", "2": "2*m*g"}} with "correct_answer_preview": {"P": "1", "Q": "2"}).',
   '- For organic_chem (rdkit): Verify ALL molecules in RDKit (reactants, products, options_smiles, correct_answer_smiles), using role="reactant" vs role="product" on molecules entries. CRITICAL ANTI-LEAK RULE: NEVER put target products, intermediates being asked for, or answer SMILES into stem_smiles or role="reactant". ONLY put starting materials/stem structures intended for student display into stem_smiles (or role="reactant"). If no stem diagram is needed, set render_svg=false and omit stem_smiles.',
@@ -443,7 +530,7 @@ const QUESTION_DRAFT_CONTRACT = [
   '  "options": null (when question_type="numerical")',
   '    | [{"key": "A", "text": "<string>", "misconception": "<optional string for distractors>"}] (when single_choice or multi_correct; >=2 unique keys)',
   '    | {"list_i": [{"key": "P", "text": "<string>"}], "list_ii": [{"key": "1", "text": "<string>"}], "choices": [{"key": "A", "text": "<string>"}]} (when match_list)',
-  '    | {"stem": "<string>", "sub_questions": [{"id": "q1", "prompt": "<string>", "question_type": "single_choice|multi_correct|numerical", "options": [...], "numerical_tolerance": {"min": 0, "max": 1}}]} (when paragraph),',
+  '    | {"stem": "<string>", "sub_questions": [{"id": "q1", "prompt": "<string>", "question_type": "single_choice|multi_correct|numerical", "options": [...], "numerical_tolerance": {"min": 0, "max": 1}}, {"id": "q2", "...": "..."}]} (when paragraph; MUST include >= 2 distinct sub_questions sharing the passage),',
   '  "correct_answer": <finite number (numerical) | option key string e.g. "A" (single_choice) | unique option key array e.g. ["A","C"] (multi_correct) | choice key or mapping object (match_list) | sub_question id map (paragraph)>,',
   '  "numerical_tolerance": {"min": <number>, "max": <number>} | null (REQUIRED when question_type="numerical", min < correct_answer < max; null otherwise),',
   '  "question_type": "single_choice" | "multi_correct" | "numerical" | "match_list" | "paragraph",',
@@ -471,6 +558,8 @@ const QUESTION_DRAFT_CONTRACT = [
   '- Keep subject, sub_branch, chapter, verification_route, question_type, atomic_concepts, apparatus_or_object, blueprint_id, and declared_constants exact.',
   '- JSON Escaping: Escape EVERY LaTeX backslash inside JSON string values as \\\\ (e.g. \\\\frac, \\\\theta, \\\\sqrt, \\\\text, \\\\left, \\\\right). Never emit single-backslash JSON escapes such as \\s, \\d, \\l, \\p, or non-hex \\u.',
   '- LaTeX Hygiene: Keep all delimiters balanced across statement, solution, solution_steps, and options. NEVER nest single $ inside $$...$$ display math blocks, NEVER nest \\(...\\) inside $...$, and NEVER leave \\left without a matching \\right (use \\right. when an invisible right delimiter is needed) inside the same math block.',
+  '- Target Answer Placement: When targetCorrectKey, targetCorrectKeys, or targetSubQuestionKeys is specified, you MUST place the verified correct answer(s) at those exact key(s) rather than defaulting to "A", and match all solution/derivation references accordingly.',
+  '- Paragraph Sub-Questions: When question_type="paragraph", options.sub_questions MUST contain at least 2 distinct sub-questions (q1 and q2, or more) built from the same shared passage.',
 ].join('\n');
 
 const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
@@ -692,6 +781,17 @@ export function createGeminiProviders(
     },
 
     wrapVerifiedProblemProse(input: WrapProseInput, ctx?: LlmCallContext) {
+      const questionType = input.modelSpec.question_type;
+      const answerLayout = resolveTargetAnswerLayout(
+        questionType,
+        input,
+        input.modelSpec,
+        options.randomIndex,
+      );
+      const layoutInstruction = buildTargetAnswerLayoutInstruction(
+        questionType,
+        answerLayout,
+      );
       return callStructuredGemini<QuestionDraft>({
         client,
         model: models.generator,
@@ -699,10 +799,11 @@ export function createGeminiProviders(
         stage: 'stage2_prose_wrap',
         systemInstruction: [
           'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with balanced LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly. Preserve numerical_tolerance, declared_constants, verification_script, and copy input.diagramSvg verbatim into diagram_source (or null). Set distractors_verified=true. Escape all LaTeX backslashes as \\\\ in JSON strings, never nest $ inside $$...$$, and always pair every \\left with \\right (or \\right.).',
+          ...(layoutInstruction ? ['', layoutInstruction] : []),
           '',
           QUESTION_DRAFT_CONTRACT,
         ].join('\n'),
-        contents: JSON.stringify(input),
+        contents: JSON.stringify({ ...input, ...answerLayout }),
         schema: QuestionDraftSchema,
         temperature: 0.2,
         ctx,
@@ -710,6 +811,17 @@ export function createGeminiProviders(
     },
 
     generateRagQuestion(input: GenerateRagQuestionInput, ctx?: LlmCallContext) {
+      const questionType = input.composition.question_type;
+      const answerLayout = resolveTargetAnswerLayout(
+        questionType,
+        input,
+        undefined,
+        options.randomIndex,
+      );
+      const layoutInstruction = buildTargetAnswerLayoutInstruction(
+        questionType,
+        answerLayout,
+      );
       return callStructuredGemini<QuestionDraft>({
         client,
         model: models.generator,
@@ -717,10 +829,11 @@ export function createGeminiProviders(
         stage: 'stage2_rag_synthesis',
         systemInstruction: [
           'Synthesize a JEE Advanced Inorganic Chemistry question strictly grounded in the provided NCERT and J.D. Lee chunks. Do not introduce ungrounded exceptions. Set verification_route="rag", subject="Chemistry", sub_branch="inorganic_chem", diagram_source=null, declared_constants={}, distractors_verified=true, verification_script="rag:<chunk_ids>", and verification_output={"grounded_chunks": [<chunk_ids>]}.',
+          ...(layoutInstruction ? ['', layoutInstruction] : []),
           '',
           QUESTION_DRAFT_CONTRACT,
         ].join('\n'),
-        contents: JSON.stringify(input.composition),
+        contents: JSON.stringify({ ...input.composition, ...answerLayout }),
         schema: QuestionDraftSchema,
         temperature: 0.2,
         ctx,

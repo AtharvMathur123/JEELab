@@ -68,8 +68,14 @@ export {
 } from './llm/cost-tracker.js';
 
 export {
+  ANSWER_OPTION_KEYS,
+  MULTI_CORRECT_CARDINALITY_WEIGHTS,
+  MULTI_CORRECT_KEY_COMBINATIONS,
+  MULTI_CORRECT_SUBSETS_BY_SIZE,
   PermanentLlmError,
   TransientLlmError,
+  rollTargetAnswerLayout,
+  type AnswerOptionKey,
   type BlindSolveInput,
   type EmbeddingProvider,
   type EmbeddingResponse,
@@ -87,6 +93,7 @@ export {
   type RepairedDraftPayload,
   type SolutionConsistencyInput,
   type SolverLlmProvider,
+  type TargetAnswerLayout,
   type VerificationModelSpec,
   type VlmLlmProvider,
   type VlmVerifyInput,

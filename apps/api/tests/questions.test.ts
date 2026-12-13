@@ -216,9 +216,15 @@ describe('Task 4.3: Published question listing, filtering, search & solution-tog
               { key: 'B', text: 'Positive', misconception: 'Forgot ideal gas U(T)' },
             ],
           },
+          {
+            id: 'q2',
+            prompt: 'Ratio W/(RT) when V2 = e * V1?',
+            question_type: 'numerical',
+            numerical_tolerance: { min: 0.99, max: 1.01 },
+          },
         ],
       },
-      correct_answer: { q1: 'A' },
+      correct_answer: { q1: 'A', q2: 1 },
       status: 'published',
     });
     const draftId = await insertQuestionFixture(ctx.adminPool, { status: 'draft' });
