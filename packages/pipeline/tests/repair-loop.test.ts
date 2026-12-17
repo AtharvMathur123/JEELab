@@ -35,6 +35,7 @@ import {
   createInMemoryRepairStateStore,
   createPostgresRepairStateStore,
   extractRepairFeedback,
+  isDuplicateSimilarityRejection,
   runRepairLoop,
 } from '../src/stage4/repair-loop.js';
 import { createInMemorySimilarityDataSource } from '../src/stage4/similarity-gate.js';
@@ -651,15 +652,15 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
     });
 
     const similarityErr = new SimilarityGateError(
-      'PYQ similarity 0.8110 exceeds hard ceiling 0.78',
+      'PYQ similarity 0.8710 exceeds hard ceiling 0.85',
       {
         embedding_model: 'gemini-embedding-001',
         dimensions: 1536,
-        pyq_similarity_score: 0.811,
+        pyq_similarity_score: 0.871,
         duplicate_similarity_score: 0.2,
         nearest_published_question_id: null,
         passed: false,
-        rejection_reason: 'PYQ similarity 0.8110 exceeds hard ceiling 0.78',
+        rejection_reason: 'PYQ similarity 0.8710 exceeds hard ceiling 0.85',
         embedding: new Array<number>(1536).fill(0),
         gateLog: {
           question_id: questionId,
@@ -935,5 +936,1115 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
     });
     expect(publishedResults).toEqual([questionId]);
     expect(questionStore.getPublishedQuestion(questionId)?.status).toBe('published');
+  });
+
+  it('preserves existing difficulty across stage4_repair (and defaults missing difficulty to medium) while persisting difficulty in Postgres SQL', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const inorgComp = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'inorganic_chem',
+      question_type: 'single_choice',
+    });
+
+    const mediumDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      subject: 'Chemistry',
+      sub_branch: 'inorganic_chem',
+      chapter: inorgComp.chapter,
+      verification_route: 'rag',
+      declared_constants: {},
+      difficulty: 'medium',
+      diagram_source: null,
+    });
+
+    // Simulate repair provider returning null difficulty despite draft originally having 'medium'
+    const providers = createMockProviders({
+      repairDraft: (input) => ({
+        draft: {
+          ...input.previousDraft,
+          statement: 'Repaired inorganic chemistry statement.',
+          difficulty: null as unknown as 'medium',
+        },
+        repairSummary: 'Fixed inorganic chemistry wording while omitting difficulty.',
+      }),
+    });
+
+    const sqlLog: Array<{ sql: string; params: unknown[] | undefined }> = [];
+    const mockDb: SqlQueryable = {
+      async query(sql, params) {
+        sqlLog.push({ sql, params });
+        return { rows: [{ id: randomUUID() }] };
+      },
+    };
+    const pgRepairStore = createPostgresRepairStateStore(mockDb);
+
+    const preservedRes = await runRepairLoop({
+      questionId,
+      batchId,
+      composition: inorgComp,
+      initialDraft: mediumDraft,
+      initialFailure: { failureStage: 'stage4_structural', feedback: 'Minor typo' },
+      providers,
+      costTracker: new QuestionCostTracker({ questionId }),
+      stateStore: pgRepairStore,
+      verifyCandidate: async () => ({ passed: true, gateLogs: [] }),
+    });
+
+    expect(preservedRes.repaired).toBe(true);
+    expect(preservedRes.finalDraft.difficulty).toBe('medium');
+
+    const repairingUpdate = sqlLog.find((q) => q.sql.includes("SET status = 'repairing'"));
+    const afterRepairUpdate = sqlLog.find((q) => q.sql.includes('SET statement = $1'));
+    expect(repairingUpdate?.sql).toContain('difficulty =');
+    expect(repairingUpdate?.params).toContain('medium');
+    expect(afterRepairUpdate?.sql).toContain('difficulty =');
+    expect(afterRepairUpdate?.params).toContain('medium');
+
+    // If initialDraft itself lacked difficulty (e.g. null from legacy draft), default cleanly to 'medium'
+    const draftWithNullDifficulty = {
+      ...mediumDraft,
+      difficulty: null,
+    } as unknown as Parameters<typeof runRepairLoop>[0]['initialDraft'];
+    const defaultedRes = await runRepairLoop({
+      questionId: randomUUID(),
+      batchId,
+      composition: inorgComp,
+      initialDraft: draftWithNullDifficulty,
+      initialFailure: { failureStage: 'stage4_structural', feedback: 'Minor typo' },
+      providers,
+      costTracker: new QuestionCostTracker({ questionId }),
+      verifyCandidate: async () => ({ passed: true, gateLogs: [] }),
+    });
+
+    expect(defaultedRes.repaired).toBe(true);
+    expect(defaultedRes.finalDraft.difficulty).toBe('medium');
+  });
+
+  it('caps pyq_similarity repair retries at 1 attempt while failing fast directly to retired on duplicate_similarity rejection', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const inorgComp = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'inorganic_chem',
+      question_type: 'single_choice',
+    });
+    const inorgDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      subject: 'Chemistry',
+      sub_branch: 'inorganic_chem',
+      chapter: inorgComp.chapter,
+      verification_route: 'rag',
+      declared_constants: {},
+      difficulty: 'medium',
+      diagram_source: null,
+    });
+
+    const repeatPyqErr = new SimilarityGateError(
+      'PYQ similarity 0.8700 exceeds hard ceiling 0.85',
+      {
+        embedding_model: 'gemini-embedding-001',
+        dimensions: 1536,
+        pyq_similarity_score: 0.87,
+        duplicate_similarity_score: 0.25,
+        nearest_published_question_id: null,
+        passed: false,
+        rejection_reason: 'PYQ similarity 0.8700 exceeds hard ceiling 0.85',
+        embedding: new Array<number>(1536).fill(0),
+        gateLog: {
+          question_id: questionId,
+          gate_name: 'pyq_similarity',
+          passed: false,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        duplicateGateLog: {
+          question_id: questionId,
+          gate_name: 'duplicate_similarity',
+          passed: true,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        llmMeta: {
+          model: 'gemini-embedding-001',
+          role: 'embedder',
+          stage: 'stage4_similarity_embedding',
+          latencyMs: 5,
+          usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+          estimatedCostUsd: 0,
+        },
+      },
+    );
+
+    const pyqRepairSpy = vi.fn((input) => ({
+      draft: input.previousDraft,
+      repairSummary: 'Paraphrased.',
+    }));
+    const pyqStore = createInMemoryRepairStateStore();
+
+    expect(isDuplicateSimilarityRejection(repeatPyqErr)).toBe(false);
+    const pyqHaltedRes = await runRepairLoop({
+      questionId,
+      batchId,
+      composition: inorgComp,
+      initialDraft: inorgDraft,
+      initialFailure: repeatPyqErr,
+      providers: createMockProviders({ repairDraft: pyqRepairSpy }),
+      costTracker: new QuestionCostTracker({ questionId }),
+      stateStore: pyqStore,
+      verifyCandidate: async () => ({ passed: false, failure: repeatPyqErr }),
+    });
+
+    expect(pyqRepairSpy).toHaveBeenCalledTimes(1);
+    expect(pyqHaltedRes.repaired).toBe(false);
+    expect(pyqHaltedRes.status).toBe('retired');
+    expect(pyqHaltedRes.haltedReason).toBe('max_attempts_exhausted');
+    expect(pyqHaltedRes.attemptsUsed).toBe(1);
+    expect(pyqStore.getDisagreements()).toHaveLength(1);
+    expect(pyqStore.getDisagreements()[0]!.failure_stage).toBe('stage4_similarity');
+
+    // Internal duplicate rejection skips stage4_repair completely and retires immediately
+    const dupQuestionId = randomUUID();
+    const dupErr = new SimilarityGateError(
+      'Internal duplicate detected (cosine similarity 0.9200 >= 0.9)',
+      {
+        embedding_model: 'gemini-embedding-001',
+        dimensions: 1536,
+        pyq_similarity_score: 0.4,
+        duplicate_similarity_score: 0.92,
+        nearest_published_question_id: randomUUID(),
+        passed: false,
+        rejection_reason: 'Internal duplicate detected (cosine similarity 0.9200 >= 0.9)',
+        embedding: new Array<number>(1536).fill(0),
+        gateLog: {
+          question_id: dupQuestionId,
+          gate_name: 'pyq_similarity',
+          passed: true,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        duplicateGateLog: {
+          question_id: dupQuestionId,
+          gate_name: 'duplicate_similarity',
+          passed: false,
+          solver_a_assumptions: null,
+          solver_b_assumptions: null,
+          details: {},
+        },
+        llmMeta: {
+          model: 'gemini-embedding-001',
+          role: 'embedder',
+          stage: 'stage4_similarity_embedding',
+          latencyMs: 5,
+          usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+          estimatedCostUsd: 0,
+        },
+      },
+    );
+
+    expect(isDuplicateSimilarityRejection(dupErr)).toBe(true);
+    expect(isDuplicateSimilarityRejection(extractRepairFeedback(dupErr))).toBe(true);
+
+    const dupRepairSpy = vi.fn((input) => ({
+      draft: input.previousDraft,
+      repairSummary: 'Should never be called.',
+    }));
+    const dupStore = createInMemoryRepairStateStore();
+    const dupHaltedRes = await runRepairLoop({
+      questionId: dupQuestionId,
+      batchId,
+      composition: { ...inorgComp, questionId: dupQuestionId },
+      initialDraft: inorgDraft,
+      initialFailure: dupErr,
+      providers: createMockProviders({ repairDraft: dupRepairSpy }),
+      costTracker: new QuestionCostTracker({ questionId: dupQuestionId }),
+      stateStore: dupStore,
+      verifyCandidate: async () => ({ passed: false, failure: dupErr }),
+    });
+
+    expect(dupRepairSpy).not.toHaveBeenCalled();
+    expect(dupHaltedRes.repaired).toBe(false);
+    expect(dupHaltedRes.status).toBe('retired');
+    expect(dupHaltedRes.attemptsUsed).toBe(0);
+    expect(dupStore.getTransitions()).toHaveLength(1);
+    expect(dupStore.getTransitions()[0]!.toStatus).toBe('retired');
+    expect(dupStore.getDisagreements()).toHaveLength(1);
+    expect(dupStore.getDisagreements()[0]!.failure_stage).toBe('stage4_similarity');
+
+    // Validation job handler also skips queues.repair and retires straight to validation_disagreements
+    const handlerBatchId = randomUUID();
+    const handlerQId = randomUUID();
+    const handlerComp = createMockIdeationComposition({
+      questionId: handlerQId,
+      batchId: handlerBatchId,
+      sub_branch: 'inorganic_chem',
+      question_type: 'single_choice',
+    });
+    const chunkIds = handlerComp.inorganic_chunks.map((c) => c.id);
+    const handlerDraft = createMockQuestionDraft({
+      batch_id: handlerBatchId,
+      subject: 'Chemistry',
+      sub_branch: 'inorganic_chem',
+      chapter: handlerComp.chapter,
+      question_type: 'single_choice',
+      verification_route: 'rag',
+      verification_script: `rag:${chunkIds.join(',')}`,
+      verification_output: { grounded_chunks: chunkIds },
+      apparatus_or_object: null,
+      declared_constants: {},
+      diagram_source: null,
+      statement:
+        'Which complex ion exhibits square planar geometry and diamagnetic behaviour per NCERT crystal field theory?',
+      options: [
+        { key: 'A', text: '$[\\text{Ni}(\\text{CN})_4]^{2-}$' },
+        { key: 'B', text: '$[\\text{NiCl}_4]^{2-}$', misconception: 'Weak field tetrahedral' },
+        { key: 'C', text: '$[\\text{CoF}_6]^{3-}$', misconception: 'High-spin octahedral' },
+        { key: 'D', text: '$[\\text{Fe}(\\text{H}_2\\text{O})_6]^{2+}$', misconception: 'Paramagnetic aqua complex' },
+      ],
+      correct_answer: 'A',
+      solution:
+        'Strong-field $\\text{CN}^-$ causes pairing in $\\text{Ni}^{2+}$, yielding square planar $[\\text{Ni}(\\text{CN})_4]^{2-}$.',
+      solution_steps: [
+        {
+          step_number: 1,
+          title: 'Assess ligand field strength',
+          explanation: '$\\text{CN}^-$ is a strong-field ligand forcing $dsp^2$ hybridization.',
+        },
+      ],
+    });
+
+    const dupVector = new Array<number>(1536).fill(0);
+    dupVector[2] = 1;
+    const pyqVector = new Array<number>(1536).fill(0);
+    pyqVector[0] = 1;
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: handlerBatchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const qStore = createInMemoryPipelineQuestionStore();
+    const handlerQueues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const handlerProviders = createMockProviders({
+      embedText: () => dupVector,
+      solveBlindA: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_a',
+          model: 'gemini-3.8-flash',
+          python_script: null,
+          final_answer: 'A',
+        }),
+      solveBlindB: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_b',
+          model: 'gemini-3.8-flash',
+          python_script: null,
+          final_answer: 'A',
+        }),
+    });
+
+    const handlers = createPipelineJobHandlers({
+      queues: handlerQueues,
+      providers: handlerProviders,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: handlerComp.selected_concepts,
+        blueprints: [handlerComp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [pyqVector],
+        publishedQuestions: [{ id: randomUUID(), embedding: dupVector }],
+      }),
+      batchRepository: batchRepo,
+      questionStore: qStore,
+      sandboxExecutors: {
+        runSympySandbox: createMockPassingSympyRepl(),
+      },
+    });
+
+    await expect(
+      handlers.validation!({
+        data: {
+          batchId: handlerBatchId,
+          questionId: handlerQId,
+          stage: 'validation',
+          sub_branch: 'inorganic_chem',
+          question_type: 'single_choice',
+          chapter: handlerComp.chapter,
+          repairAttempt: 0,
+          data: {
+            composition: handlerComp,
+            draft: handlerDraft,
+            currentStatus: 'draft',
+            gateLogs: [],
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.validation>>[0]),
+    ).rejects.toThrow(/failed at stage4_similarity/);
+
+    expect(handlerQueues.repair.add).not.toHaveBeenCalled();
+    expect(handlerQueues.publish.add).not.toHaveBeenCalled();
+    expect(qStore.getDisagreements()).toHaveLength(1);
+    expect(qStore.getDisagreements()[0]!.question_id).toBe(handlerQId);
+    expect(qStore.getDisagreements()[0]!.failure_stage).toBe('stage4_similarity');
+  });
+
+  it('passes originalModelSpec through handlers.repair and forbids flipping rdkit render_svg from true to false during repair', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const orgComp = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'organic_chem',
+      question_type: 'single_choice',
+    });
+    const originalSpec = {
+      verification_route: 'rdkit' as const,
+      question_type: 'single_choice' as const,
+      sub_branch: 'organic_chem' as const,
+      chapter: orgComp.chapter,
+      verification_script: 'rdkit:step',
+      declared_constants: {},
+      numerical_tolerance: null,
+      expected_sanity_checks: ['SanitizeMol'],
+      correct_answer_preview: 'A',
+      rdkit_payload: {
+        smiles: 'CC=O',
+        stem_smiles: ['CC=O'],
+        molecules: [
+          { smiles: 'CC=O', role: 'reactant' as const, label: 'Compound 1' },
+          { smiles: 'CCO', role: 'product' as const, label: 'Product' },
+        ],
+        reaction_smarts: '[C:1]=[O:2]>>[C:1][O:2]',
+        steps: [{ reaction_smarts: '[C:1]=[O:2]>>[C:1][O:2]', reactants: ['CC=O'] }],
+        render_svg: true,
+      },
+      modeling_notes: 'Original diagram spec.',
+    };
+    const fallbackDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      subject: 'Chemistry',
+      sub_branch: 'organic_chem',
+      chapter: orgComp.chapter,
+      verification_route: 'rdkit',
+      declared_constants: {},
+      diagram_source: null,
+    });
+
+    const repairSpy = vi.fn((input: RepairDraftInput) => ({
+      draft: input.previousDraft,
+      updatedVerificationSpec: {
+        ...originalSpec,
+        rdkit_payload: {
+          ...originalSpec.rdkit_payload,
+          render_svg: false,
+        },
+      },
+      repairSummary: 'Tried disabling render_svg.',
+    }));
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const qStore = createInMemoryPipelineQuestionStore();
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const handlers = createPipelineJobHandlers({
+      queues,
+      providers: createMockProviders({ repairDraft: repairSpy }),
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: orgComp.selected_concepts,
+        blueprints: [orgComp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [],
+        publishedQuestions: [],
+      }),
+      batchRepository: batchRepo,
+      questionStore: qStore,
+    });
+
+    const repairResult = await handlers.repair!({
+      data: {
+        batchId,
+        questionId,
+        stage: 'repair',
+        sub_branch: 'organic_chem',
+        question_type: 'single_choice',
+        chapter: orgComp.chapter,
+        repairAttempt: 1,
+        data: {
+          composition: orgComp,
+          modelSpec: originalSpec,
+          draft: fallbackDraft,
+          gateLogs: [],
+          repairFeedback: {
+            failureStage: 'stage2_rdkit_sandbox',
+            feedback: 'steps must be non-empty',
+          },
+          currentStatus: 'draft',
+        },
+      },
+    } as unknown as Parameters<NonNullable<typeof handlers.repair>>[0]);
+
+    expect(repairResult).toEqual({
+      stage: 'repair',
+      repaired: false,
+      haltedReason: 'max_attempts_exhausted',
+    });
+
+    expect(repairSpy).toHaveBeenCalledTimes(3);
+    for (const call of repairSpy.mock.calls) {
+      expect(call[0].originalModelSpec).toEqual(originalSpec);
+    }
+    expect(qStore.getDisagreements()).toHaveLength(1);
+    expect(qStore.getDisagreements()[0]!.traceback).toContain(
+      'cannot flip rdkit_payload.render_svg to false',
+    );
+  });
+
+  it('locks Physics diagrams during repair and rejects attempts that strip diagram_primitives or null out diagram_source', async () => {
+    const questionId = randomUUID();
+    const batchId = randomUUID();
+    const physComp = createMockIdeationComposition({
+      questionId,
+      batchId,
+      sub_branch: 'physics',
+      chapter: 'Rotational Motion',
+      question_type: 'numerical',
+    });
+    const originalSpec = {
+      verification_route: 'sympy' as const,
+      question_type: 'numerical' as const,
+      sub_branch: 'physics' as const,
+      chapter: physComp.chapter,
+      verification_script: 'import sympy as sp\nRESULT = {"correct_answer": 4, "numerical_tolerance": {"min": 3.99, "max": 4.01}, "constants_used": {"g": 10}}',
+      declared_constants: { g: 10 },
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      expected_sanity_checks: [],
+      correct_answer_preview: 4,
+      diagram_primitives: {
+        width: 480,
+        height: 300,
+        primitives: [
+          { type: 'polygon', points: [[80, 240], [380, 240], [380, 100]] },
+          { type: 'circle', cx: 220, cy: 150, r: 20, label: 'm' },
+        ],
+      },
+      modeling_notes: 'Rolling cylinder diagram.',
+    };
+    const initialDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      sub_branch: 'physics',
+      subject: 'Physics',
+      chapter: physComp.chapter,
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      diagram_source: '<svg viewBox="0 0 480 300"><circle cx="220" cy="150" r="20"/></svg>',
+    });
+
+    // Case 1: repair tries to strip diagram_primitives via updatedVerificationSpec
+    const stripPrimitivesSpy = vi.fn((input: RepairDraftInput) => ({
+      draft: input.previousDraft,
+      updatedVerificationSpec: {
+        ...originalSpec,
+        diagram_primitives: { width: 480, height: 300, primitives: [] },
+      },
+      repairSummary: 'Stripped primitives.',
+    }));
+    const haltedStrip = await runRepairLoop({
+      questionId,
+      batchId,
+      composition: physComp,
+      initialDraft,
+      originalModelSpec: originalSpec,
+      requiresDiagram: true,
+      initialFailure: {
+        failureStage: 'stage3_vlm_consistency',
+        feedback: 'Label overlaps edge.',
+      },
+      providers: createMockProviders({ repairDraft: stripPrimitivesSpy }),
+      costTracker: new QuestionCostTracker({ questionId }),
+      stateStore: createInMemoryRepairStateStore(),
+      verifyCandidate: async () => ({ passed: true }),
+    });
+    expect(haltedStrip.repaired).toBe(false);
+    expect(haltedStrip.disagreement?.traceback).toContain('cannot strip or empty diagram_primitives');
+    for (const call of stripPrimitivesSpy.mock.calls) {
+      expect(call[0].requiresDiagram).toBe(true);
+    }
+
+    // Case 2: repair tries to null out diagram_source without updatedVerificationSpec
+    const nullSourceSpy = vi.fn((input: RepairDraftInput) => ({
+      draft: {
+        ...input.previousDraft,
+        diagram_source: null,
+      },
+      repairSummary: 'Nulled diagram_source.',
+    }));
+    const haltedNull = await runRepairLoop({
+      questionId: randomUUID(),
+      batchId,
+      composition: physComp,
+      initialDraft,
+      originalModelSpec: null,
+      requiresDiagram: true,
+      initialFailure: {
+        failureStage: 'stage3_vlm_consistency',
+        feedback: 'Fix overlapping label.',
+      },
+      providers: createMockProviders({ repairDraft: nullSourceSpy }),
+      costTracker: new QuestionCostTracker({ questionId: randomUUID() }),
+      stateStore: createInMemoryRepairStateStore(),
+      verifyCandidate: async () => ({ passed: true }),
+    });
+    expect(haltedNull.repaired).toBe(false);
+    expect(haltedNull.disagreement?.traceback).toContain('cannot null out diagram_source');
+  });
+
+  it('prevents stage4_repair from stripping plot_2d diagram_primitives on physical_chem and math drafts', async () => {
+    const qId = randomUUID();
+    const batchId = randomUUID();
+    const pchemComp = createMockIdeationComposition({
+      questionId: qId,
+      batchId,
+      sub_branch: 'physical_chem',
+      chapter: 'Chemical Kinetics',
+      question_type: 'numerical',
+    });
+    const originalPlotSpec = {
+      verification_route: 'sympy' as const,
+      question_type: 'numerical' as const,
+      sub_branch: 'physical_chem' as const,
+      chapter: 'Chemical Kinetics',
+      verification_script:
+        'import sympy as sp\nRESULT = {"correct_answer": 2, "numerical_tolerance": {"min": 1.99, "max": 2.01}, "constants_used": {}}',
+      declared_constants: {},
+      numerical_tolerance: { min: 1.99, max: 2.01 },
+      expected_sanity_checks: [],
+      correct_answer_preview: 2,
+      diagram_primitives: {
+        width: 520,
+        height: 340,
+        primitives: [
+          {
+            type: 'plot_2d',
+            x_range: [0, 4],
+            y_range: [0, 2],
+            curves: [{ expr: '2*exp(-x)' }],
+          },
+        ],
+      },
+      modeling_notes: 'First-order decay plot_2d.',
+    };
+    const pchemDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      sub_branch: 'physical_chem',
+      subject: 'Chemistry',
+      chapter: 'Chemical Kinetics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 2,
+      numerical_tolerance: { min: 1.99, max: 2.01 },
+      declared_constants: {},
+      diagram_source: '<svg viewBox="0 0 520 340"><path d="M 10 10 L 20 20"/></svg>',
+    });
+
+    const haltedStrip = await runRepairLoop({
+      questionId: qId,
+      batchId,
+      composition: pchemComp,
+      initialDraft: pchemDraft,
+      originalModelSpec: originalPlotSpec,
+      requiresDiagram: true,
+      initialFailure: {
+        failureStage: 'stage3_vlm_consistency',
+        feedback: 'Marker label overlaps curve.',
+      },
+      providers: createMockProviders({
+        repairDraft: (input) => ({
+          draft: input.previousDraft,
+          updatedVerificationSpec: {
+            ...originalPlotSpec,
+            diagram_primitives: undefined,
+          },
+          repairSummary: 'Attempted to drop plot_2d diagram.',
+        }),
+      }),
+      costTracker: new QuestionCostTracker({ questionId: qId }),
+      stateStore: createInMemoryRepairStateStore(),
+      verifyCandidate: async () => ({ passed: true }),
+    });
+
+    expect(haltedStrip.repaired).toBe(false);
+    expect(haltedStrip.disagreement?.traceback).toContain(
+      'cannot strip or empty diagram_primitives on a physical_chem question',
+    );
+  });
+
+  it('runs full verification (subject verifier + VLM + parallel Dual-Solver) on every repair without skipping solver_b', async () => {
+    const qId = randomUUID();
+    const comp = createMockIdeationComposition({
+      questionId: qId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+    });
+    const batchId = comp.batchId;
+    const origSpec = {
+      verification_route: 'sympy' as const,
+      question_type: 'numerical' as const,
+      sub_branch: 'physics' as const,
+      chapter: 'Electrostatics',
+      verification_script:
+        'import sympy as sp\ng = sp.Integer(10)\nRESULT = {"correct_answer": 4, "constants_used": {"g": 10}}',
+      declared_constants: { g: 10 },
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      expected_sanity_checks: [],
+      correct_answer_preview: 4,
+      diagram_primitives: {
+        width: 400,
+        height: 300,
+        primitives: [{ type: 'rect', x: 40, y: 40, width: 80, height: 40 }],
+      },
+      modeling_notes: 'Flux setup.',
+    };
+    const verifiedDraft = createMockQuestionDraft({
+      batch_id: batchId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+      options: null,
+      statement: 'Find the electric flux across $x = 2$.',
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+      declared_constants: { g: 10 },
+      verification_script: origSpec.verification_script,
+      diagram_source:
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect x="40" y="40" width="80" height="40"/></svg>',
+    });
+
+    const solveBlindASpy = vi.fn(async () =>
+      createMockSolverPayload({ solver_id: 'solver_a', model: 'gemini-3.8-flash', final_answer: 4 }),
+    );
+    const solveBlindBSpy = vi.fn(async () =>
+      createMockSolverPayload({ solver_id: 'solver_b', model: 'gemini-3.1-pro-preview', final_answer: 4 }),
+    );
+    const vlmSpy = vi.fn(async () => ({
+      passed: true,
+      labels_match: true,
+      angles_and_geometry_match: true,
+      stereocenters_match: true,
+      has_visual_overlap: false,
+      critique: 'Clean diagram coordinates.',
+      issues: [],
+    }));
+    const repairDraftSpy = vi.fn();
+
+    const baseProviders = createMockProviders({
+      solverAModel: 'gemini-3.8-flash',
+      solverBModel: 'gemini-3.1-pro-preview',
+      repairDraft: (input) => {
+        repairDraftSpy(input);
+        return {
+          draft: input.previousDraft,
+          updatedVerificationSpec: {
+            ...origSpec,
+            diagram_primitives: {
+              width: 400,
+              height: 300,
+              primitives: [{ type: 'rect', x: 80, y: 80, width: 80, height: 40 }],
+            },
+          },
+          repairSummary: 'Shifted box coordinates to clear label overlap.',
+        };
+      },
+      verifyDiagramConsistency: vlmSpy,
+    });
+    baseProviders.solverA.solveBlind = async () => ({
+      data: await solveBlindASpy(),
+      meta: {
+        model: 'gemini-3.8-flash',
+        role: 'solver_a',
+        stage: 'stage4_solver_a',
+        latencyMs: 1,
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+        estimatedCostUsd: 0.001,
+      },
+    });
+    baseProviders.solverB.solveBlind = async () => ({
+      data: await solveBlindBSpy(),
+      meta: {
+        model: 'gemini-3.1-pro-preview',
+        role: 'solver_b',
+        stage: 'stage4_solver_b',
+        latencyMs: 1,
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+        estimatedCostUsd: 0.002,
+      },
+    });
+
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const questionStore = createInMemoryPipelineQuestionStore();
+    await questionStore.ensureDraftQuestion({ questionId: qId, batchId, composition: comp });
+
+    const handlers = createPipelineJobHandlers({
+      providers: baseProviders,
+      batchRepository: batchRepo,
+      questionStore,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: comp.selected_concepts,
+        blueprints: [comp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [],
+        publishedQuestions: [],
+      }),
+      queues,
+      sandboxExecutors: {
+        runSympySandbox: vi.fn(async () => ({
+          ok: true as const,
+          status: 'passed' as const,
+          question_type: 'numerical' as const,
+          stdout: 'ok',
+          stderr: '',
+          duration_ms: 5,
+          correct_answer: { expr: '4', srepr: 'Integer(4)', numeric: 4 },
+          constants_verified: true,
+          tolerance_verified: true,
+          sanity_verified: true,
+          numerical_tolerance: { min: 3.99, max: 4.01 },
+          diagram_svg:
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect x="80" y="80" width="80" height="40"/></svg>',
+          containerName: 'sympy-test',
+          image: 'jeelab-sympy-sandbox' as const,
+          exitCode: 0,
+          timedOut: false,
+          oomKilled: false,
+          orchestratorDurationMs: 10,
+        })),
+      },
+    });
+
+    const repairJobRes = await handlers.repair!({
+      id: 'repair-full-reverify-job',
+      data: {
+        batchId,
+        questionId: qId,
+        stage: 'repair',
+        sub_branch: 'physics',
+        question_type: 'numerical',
+        chapter: 'Electrostatics',
+        repairAttempt: 1,
+        data: {
+          composition: comp,
+          draft: verifiedDraft,
+          modelSpec: origSpec,
+          requiresDiagram: true,
+          diagramPrimitives: origSpec.diagram_primitives,
+          vlmVerified: false,
+          gateLogs: [
+            { question_id: qId, gate_name: 'subject_verifier' as const, passed: true, details: {} },
+          ],
+          repairFeedback: {
+            failureStage: 'stage3_vlm_consistency',
+            feedback: 'Label overlapped box coordinate.',
+          },
+        },
+      },
+      attemptsMade: 0,
+    } as never);
+
+    expect(repairJobRes).toMatchObject({ stage: 'repair', repaired: true });
+    expect(repairDraftSpy).toHaveBeenCalledTimes(1);
+    expect(vlmSpy).toHaveBeenCalledTimes(1);
+    expect(solveBlindASpy).toHaveBeenCalledTimes(1);
+    expect(solveBlindBSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('completes downstream Stage 4 quality/consistency gates and stage5_publish in c1a5b84 order ([dual_solver, similarity, syllabus_quality]) when an explicit deadline expires after Dual-Solver', async () => {
+    const qId = randomUUID();
+    const comp = createMockIdeationComposition({
+      questionId: qId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+    });
+    const batchId = comp.batchId;
+    const draft = createMockQuestionDraft({
+      batch_id: batchId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+    });
+
+    const t0 = 1_750_000_000_000;
+    let fakeNow = t0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const deadlineMs = t0 + 1_000;
+
+    try {
+      const callOrder: string[] = [];
+      const providers = createMockProviders({
+        solveBlindA: () => {
+          callOrder.push('solver_a');
+          return createMockSolverPayload({
+            solver_id: 'solver_a',
+            model: 'gemini-2.5-pro',
+            final_answer: 4,
+          });
+        },
+        solveBlindB: () => {
+          callOrder.push('solver_b');
+          // Simulate wall-clock deadline expiring while Pro Solver B executes
+          fakeNow = t0 + 5_000;
+          return createMockSolverPayload({
+            solver_id: 'solver_b',
+            model: 'gemini-2.5-flash',
+            final_answer: 4,
+          });
+        },
+      });
+
+      const origEmbed = providers.embedder.embedText;
+      const embedSpy = vi.fn(async (text: string, ctx) => {
+        callOrder.push('similarity_embed');
+        expect(Date.now()).toBeGreaterThan(deadlineMs);
+        expect(ctx?.costTracker?.isDeadlineBypassed()).toBe(true);
+        ctx?.costTracker?.assertCanProceed(0, 0);
+        return origEmbed(text, ctx);
+      });
+      providers.embedder.embedText = embedSpy;
+
+      const origJudgeQuality = providers.judge.evaluateQualityAndSyllabus;
+      const qualitySpy = vi.fn(async (input, ctx) => {
+        callOrder.push('syllabus_quality');
+        expect(Date.now()).toBeGreaterThan(deadlineMs);
+        expect(ctx?.costTracker?.isDeadlineBypassed()).toBe(true);
+        ctx?.costTracker?.assertCanProceed(0, 0);
+        return origJudgeQuality(input, ctx);
+      });
+      providers.judge.evaluateQualityAndSyllabus = qualitySpy;
+
+      const queues = Object.fromEntries(
+        PIPELINE_QUEUE_NAMES.map((stage) => [
+          stage,
+          {
+            name: stage,
+            add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+            pause: vi.fn(async () => undefined),
+            getWaiting: vi.fn(async () => []),
+            getDelayed: vi.fn(async () => []),
+          },
+        ]),
+      ) as unknown as PipelineQueueMap;
+      const batchRepo = createInMemoryBatchRepository();
+      await batchRepo.createBatch({ id: batchId, enqueued: 1, maxCostUsd: 2.0, maxFailureRate: 0.8 });
+      const questionStore = createInMemoryPipelineQuestionStore();
+      await questionStore.ensureDraftQuestion({ questionId: qId, batchId, composition: comp });
+
+      const handlers = createPipelineJobHandlers({
+        providers,
+        batchRepository: batchRepo,
+        questionStore,
+        ideationDataSource: createInMemoryIdeationDataSource({
+          concepts: comp.selected_concepts,
+          blueprints: [comp.blueprint],
+        }),
+        similarityDataSource: createInMemorySimilarityDataSource({
+          pyqEmbeddings: [],
+          publishedQuestions: [],
+        }),
+        queues,
+        sandboxExecutors: { runSympySandbox: createMockPassingSympyRepl() },
+      });
+
+      const validationRes = await handlers.validation!({
+        id: 'val-deadline-survival',
+        data: {
+          batchId,
+          questionId: qId,
+          stage: 'validation',
+          sub_branch: 'physics',
+          question_type: 'numerical',
+          chapter: 'Electrostatics',
+          repairAttempt: 0,
+          data: {
+            composition: comp,
+            draft,
+            deadlineMs,
+            gateLogs: [{ question_id: qId, gate_name: 'subject_verifier' as const, passed: true, details: {} }],
+          },
+        },
+        attemptsMade: 0,
+      } as never);
+      expect(validationRes).toEqual({ stage: 'validation', passed: true });
+      expect(embedSpy).toHaveBeenCalledTimes(1);
+      expect(qualitySpy).toHaveBeenCalledTimes(1);
+      expect(callOrder.slice(0, 4)).toEqual([
+        'solver_a',
+        'solver_b',
+        'similarity_embed',
+        'syllabus_quality',
+      ]);
+
+      const publishEnqueuedPayload = (queues.publish.add as ReturnType<typeof vi.fn>).mock.calls[0]![1] as {
+        data: Record<string, unknown>;
+      };
+      const publishRes = await handlers.publish!({
+        id: 'pub-deadline-survival',
+        data: {
+          batchId,
+          questionId: qId,
+          stage: 'publish',
+          sub_branch: 'physics',
+          question_type: 'numerical',
+          chapter: 'Electrostatics',
+          repairAttempt: 0,
+          data: publishEnqueuedPayload.data,
+        },
+        attemptsMade: 0,
+      } as never);
+      expect(publishRes).toMatchObject({ questionId: qId });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('retries a transient MAX_TOKENS / JSON truncation once in-place inside repair-loop and dual-solver without restarting repair from attempt=1', async () => {
+    const comp = createMockIdeationComposition({
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+    });
+    const draft = createMockQuestionDraft({
+      batch_id: comp.batchId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+    });
+
+    let repairCalls = 0;
+    const providers = createMockProviders({
+      repairDraft: (input) => {
+        repairCalls += 1;
+        if (repairCalls === 1) {
+          throw new Error('Gemini repair response was truncated (finishReason=MAX_TOKENS)');
+        }
+        return {
+          draft: input.previousDraft,
+          repairSummary: 'Recovered on in-place retry.',
+        };
+      },
+      solveBlindA: (() => {
+        let solverCalls = 0;
+        return () => {
+          solverCalls += 1;
+          if (solverCalls === 1) {
+            throw new Error('Gemini solver_a returned invalid JSON: Unexpected end of JSON input');
+          }
+          return createMockSolverPayload({
+            solver_id: 'solver_a',
+            model: 'gemini-3.8-flash',
+            final_answer: 4,
+          });
+        };
+      })(),
+      solveBlindB: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_b',
+          model: 'gemini-3.1-pro-preview',
+          final_answer: 4,
+        }),
+    });
+
+    const repairRes = await runRepairLoop({
+      questionId: comp.questionId,
+      batchId: comp.batchId,
+      composition: comp,
+      initialDraft: draft,
+      initialFailure: {
+        failureStage: 'stage4_dual_solver',
+        feedback: 'Initial mismatch.',
+      },
+      providers,
+      costTracker: new QuestionCostTracker({ questionId: comp.questionId }),
+      stateStore: createInMemoryRepairStateStore(),
+      verifyCandidate: async ({ draft: d }) => {
+        const gateOut = await runDualSolverGate({
+          questionId: comp.questionId,
+          draft: d,
+          providers: { solverA: providers.solverA, solverB: providers.solverB },
+          runSympySandbox: createMockPassingSympyRepl(),
+        });
+        assertDualSolverGatePassed(gateOut);
+        return { passed: true, gateLogs: [gateOut.gateLog] };
+      },
+    });
+
+    expect(repairRes.repaired).toBe(true);
+    // In-place retry succeeded within iteration 1 without bumping repair attempt to 2!
+    expect(repairRes.attemptsUsed).toBe(1);
+    expect(repairCalls).toBe(2);
   });
 });

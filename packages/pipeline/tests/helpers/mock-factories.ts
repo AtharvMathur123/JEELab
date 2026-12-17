@@ -64,7 +64,7 @@ export function createMockInorganicChunks(
     {
       id: randomUUID(),
       chapter,
-      source: 'JD_Lee',
+      source: 'NCERT',
       fact_text:
         '[Ni(CN)4]2- is square planar (dsp2, diamagnetic) whereas [NiCl4]2- is tetrahedral (sp3, paramagnetic with 2 unpaired electrons).',
     },

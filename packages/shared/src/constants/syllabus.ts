@@ -319,11 +319,13 @@ export const ALLOWED_CHAPTERS_BY_SUB_BRANCH: Record<SubBranch, readonly string[]
   inorganic_chem: [
     'Periodic Properties',
     'Chemical Bonding & Molecular Structure',
+    'Hydrogen',
     's-Block Elements',
-    'p-Block Elements',
+    'p-Block Elements (Groups 13-14)',
+    'Metallurgy',
+    'p-Block Elements (Groups 15-18)',
     'd and f Block Elements',
     'Coordination Compounds',
-    'Metallurgy',
     'Qualitative Salt Analysis',
   ],
 };

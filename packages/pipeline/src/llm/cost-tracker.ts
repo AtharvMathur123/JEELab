@@ -18,6 +18,7 @@ export interface TokenUsage {
   outputTokens: number;
   totalTokens: number;
   cachedInputTokens?: number;
+  trafficType?: string;
 }
 
 export interface ModelPricingRates {
@@ -44,6 +45,10 @@ export const GEMINI_MODEL_PRICING_USD_PER_1M: Record<string, ModelPricingRates> 
   'gemini-3.5-flash-lite': {
     inputPerMillionUsd: 0.3,
     outputPerMillionUsd: 2.5,
+  },
+  'gemini-3.1-flash-lite': {
+    inputPerMillionUsd: 0.25,
+    outputPerMillionUsd: 1.5,
   },
   'gemini-2.5-pro': {
     inputPerMillionUsd: 1.25,
@@ -90,9 +95,17 @@ function roundUsd(amount: number): number {
 
 export function calculateTokenCostUsd(model: string, usage: TokenUsage): number {
   const pricing = resolveModelPricing(model);
-  const inputCost = (Math.max(0, usage.inputTokens) / 1_000_000) * pricing.inputPerMillionUsd;
-  const outputCost = (Math.max(0, usage.outputTokens) / 1_000_000) * pricing.outputPerMillionUsd;
-  return roundUsd(inputCost + outputCost);
+  const flexMultiplier = usage.trafficType === 'ON_DEMAND_FLEX' ? 0.5 : 1.0;
+  const totalInput = Math.max(0, usage.inputTokens);
+  const cachedInput = Math.min(Math.max(0, usage.cachedInputTokens ?? 0), totalInput);
+  const uncachedInput = totalInput - cachedInput;
+  const inputCostUsd =
+    ((uncachedInput * flexMultiplier + cachedInput * 0.1) / 1_000_000) *
+    pricing.inputPerMillionUsd;
+  const outputCostUsd =
+    ((Math.max(0, usage.outputTokens) * flexMultiplier) / 1_000_000) *
+    pricing.outputPerMillionUsd;
+  return roundUsd(inputCostUsd + outputCostUsd);
 }
 
 export interface CostLedgerEntry {
@@ -130,10 +143,34 @@ export class QuestionBudgetExceededError extends Error {
   }
 }
 
+export class QuestionDeadlineExceededError extends Error {
+  readonly retryable = false as const;
+  readonly deadlineMs: number;
+  readonly questionId?: string;
+  readonly stage?: string;
+
+  constructor(params: {
+    deadlineMs: number;
+    questionId?: string;
+    stage?: string;
+    message?: string;
+  }) {
+    super(
+      params.message ??
+        `Question${params.questionId ? ` ${params.questionId}` : ''} exceeded 10-minute wall-clock deadline (${params.deadlineMs})${params.stage ? ` at stage=${params.stage}` : ''}`,
+    );
+    this.name = 'QuestionDeadlineExceededError';
+    this.deadlineMs = params.deadlineMs;
+    this.questionId = params.questionId;
+    this.stage = params.stage;
+  }
+}
+
 export interface QuestionCostTrackerOptions {
   questionId: string;
   maxTokens?: number;
   maxCostUsd?: number;
+  deadlineMs?: number;
   initialInputTokens?: number;
   initialOutputTokens?: number;
   initialTokensUsed?: number;
@@ -142,26 +179,30 @@ export interface QuestionCostTrackerOptions {
 
 export const DEFAULT_PER_QUESTION_MAX_TOKENS = 120_000;
 export const DEFAULT_PER_QUESTION_MAX_COST_USD = 0.5;
+export const DEFAULT_PER_QUESTION_MAX_DURATION_MS: number | undefined = undefined;
 
 /**
- * Enforces Section 5 Rule 5 per-question token and USD caps across Stage 2–4
- * calls and all repair-loop iterations.
+ * Enforces Section 5 Rule 5 per-question token, USD, and wall-clock duration caps
+ * across Stage 2–4 calls and all repair-loop iterations.
  */
 export class QuestionCostTracker {
   readonly questionId: string;
   readonly maxTokens: number;
   readonly maxCostUsd: number;
+  readonly deadlineMs?: number;
 
   private totalInputTokens = 0;
   private totalOutputTokens = 0;
   private totalTokensUsed = 0;
   private estimatedCostUsd = 0;
+  private deadlineBypassed = false;
   private readonly ledger: CostLedgerEntry[] = [];
 
   constructor(options: QuestionCostTrackerOptions) {
     this.questionId = options.questionId;
     this.maxTokens = options.maxTokens ?? DEFAULT_PER_QUESTION_MAX_TOKENS;
     this.maxCostUsd = options.maxCostUsd ?? DEFAULT_PER_QUESTION_MAX_COST_USD;
+    this.deadlineMs = options.deadlineMs;
     this.totalInputTokens = Math.max(0, Math.trunc(options.initialInputTokens ?? 0));
     this.totalOutputTokens = Math.max(0, Math.trunc(options.initialOutputTokens ?? 0));
     this.totalTokensUsed = Math.max(
@@ -175,12 +216,16 @@ export class QuestionCostTracker {
     QuestionCostBudgetSchema.parse(this.getSnapshot());
   }
 
-  static fromSnapshot(snapshot: QuestionCostBudget): QuestionCostTracker {
+  static fromSnapshot(
+    snapshot: QuestionCostBudget,
+    deadlineMs?: number,
+  ): QuestionCostTracker {
     const parsed = QuestionCostBudgetSchema.parse(snapshot);
     return new QuestionCostTracker({
       questionId: parsed.questionId,
       maxTokens: parsed.maxTokens,
       maxCostUsd: parsed.maxCostUsd,
+      deadlineMs,
       initialInputTokens: parsed.totalInputTokens,
       initialOutputTokens: parsed.totalOutputTokens,
       initialTokensUsed: parsed.totalTokensUsed,
@@ -231,10 +276,30 @@ export class QuestionCostTracker {
     return { allowed: true };
   }
 
+  enableDeadlineBypass(): void {
+    this.deadlineBypassed = true;
+  }
+
+  isDeadlineBypassed(): boolean {
+    return this.deadlineBypassed;
+  }
+
   assertCanProceed(
     estimatedAdditionalTokens = 0,
     estimatedAdditionalCostUsd = 0,
+    options?: { ignoreDeadline?: boolean },
   ): void {
+    if (
+      !options?.ignoreDeadline &&
+      !this.deadlineBypassed &&
+      this.deadlineMs !== undefined &&
+      Date.now() >= this.deadlineMs
+    ) {
+      throw new QuestionDeadlineExceededError({
+        deadlineMs: this.deadlineMs,
+        questionId: this.questionId,
+      });
+    }
     const check = this.canAfford(estimatedAdditionalTokens, estimatedAdditionalCostUsd);
     if (!check.allowed && check.reason) {
       throw new QuestionBudgetExceededError({

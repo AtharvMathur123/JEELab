@@ -5,8 +5,15 @@ import { QuestionCostTracker } from '../src/llm/cost-tracker.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
 import type { SqlQueryable } from '../src/stage1/atomic-concept-sampler.js';
 import {
+  EXCLUDED_PHYSICAL_CHEM_DIAGRAM_CHAPTERS,
+  GRAPH_MATH_CHAPTERS,
+  GRAPH_PHYSICAL_CHEM_CHAPTERS,
+  VISUAL_PHYSICS_CHAPTERS,
   DiagramSynthesisError,
   assertCleanStandaloneSvg,
+  isPhysicalChemGraphEligibleChapter,
+  requiresPhysicsDiagram,
+  requiresQuestionDiagram,
   synthesizeDiagram,
 } from '../src/stage3/diagram-synthesizer.js';
 import {
@@ -333,5 +340,268 @@ describe('Task 3.6: Stage 3 Programmatic Diagram Synthesis & VLM Consistency Gat
     });
     expect(emptyStem.hasDiagram).toBe(false);
     expect(emptyStem.diagramSvg).toBeNull();
+  });
+
+  it('triggers requiresPhysicsDiagram for visual Physics chapters (including conditional Thermodynamics P-V/piston) and synthesizes Stage 3 SVG when Stage 2 omitted primitives', async () => {
+    expect(VISUAL_PHYSICS_CHAPTERS).toEqual([
+      'Laws of Motion',
+      'Work, Power and Energy',
+      'Center of Mass and Collisions',
+      'Rotational Motion',
+      'Gravitation',
+      'Simple Harmonic Motion',
+      'Fluid Mechanics',
+      'Ray Optics',
+      'Wave Optics',
+      'Electrostatics',
+      'Current Electricity',
+      'Magnetism',
+      'Electromagnetic Induction',
+      'Alternating Current',
+    ]);
+
+    for (const ch of VISUAL_PHYSICS_CHAPTERS) {
+      expect(requiresPhysicsDiagram({ sub_branch: 'physics', chapter: ch })).toBe(true);
+    }
+    expect(
+      requiresPhysicsDiagram({
+        sub_branch: 'physics',
+        chapter: 'Thermodynamics',
+        statement: 'An ideal monatomic gas undergoes a rectangular P-V cyclic process ABCDA.',
+      }),
+    ).toBe(true);
+    expect(
+      requiresPhysicsDiagram({
+        sub_branch: 'physics',
+        chapter: 'Thermodynamics',
+        statement: 'Compute the change in internal energy for an isothermal compression.',
+      }),
+    ).toBe(false);
+    expect(
+      requiresPhysicsDiagram({
+        sub_branch: 'physics',
+        chapter: 'Modern Physics',
+        statement: 'Calculate the stopping potential for a metallic cathode.',
+      }),
+    ).toBe(false);
+    expect(
+      requiresPhysicsDiagram({
+        sub_branch: 'math',
+        chapter: 'Rotational Motion',
+      }),
+    ).toBe(false);
+
+    // Stage 3 synthesizes clean SVG from draft when Stage 2 returned empty diagram_primitives / null diagram_source
+    const questionId = randomUUID();
+    const circuitDraft = createMockQuestionDraft({
+      sub_branch: 'physics',
+      subject: 'Physics',
+      chapter: 'Current Electricity',
+      statement: 'Find the steady-state current in the loop shown with R = 4 Ω and V = 12 V.',
+      diagram_source: null,
+    });
+    const synthCalls: string[] = [];
+    const synthResult = await synthesizeDiagram({
+      questionId,
+      sub_branch: 'physics',
+      requiresDiagram: true,
+      diagramPrimitives: { width: 480, height: 300, primitives: [] },
+      existingDiagramSource: null,
+      draft: circuitDraft,
+      synthesizeDiagramPrimitives: async () => {
+        synthCalls.push('called');
+        return {
+          data: {
+            width: 480,
+            height: 300,
+            primitives: [
+              { type: 'resistor', x1: 120, y1: 100, x2: 280, y2: 100, label: 'R = 4\\Omega' },
+              { type: 'battery', x1: 120, y1: 220, x2: 280, y2: 220, label: '12 V' },
+              { type: 'line', x1: 120, y1: 100, x2: 120, y2: 220 },
+              { type: 'line', x1: 280, y1: 100, x2: 280, y2: 220 },
+            ],
+          },
+          meta: {
+            model: 'gemini-2.5-pro',
+            role: 'generator',
+            stage: 'stage3_diagram_synthesis',
+            latencyMs: 1,
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            estimatedCostUsd: 0,
+          },
+        };
+      },
+      runSympySandbox,
+    });
+
+    expect(synthCalls).toEqual(['called']);
+    expect(synthResult.hasDiagram).toBe(true);
+    expect(synthResult.generatorKind).toBe('sympy_svg');
+    expect(synthResult.diagramSvg).toContain('<svg');
+    expect(synthResult.diagramSvg).toContain('R = 4Ω');
+
+    // When fallback is disabled and no synthesizer returns primitives, raises DiagramSynthesisError for repair routing
+    await expect(
+      synthesizeDiagram({
+        questionId,
+        sub_branch: 'physics',
+        requiresDiagram: true,
+        diagramPrimitives: null,
+        existingDiagramSource: null,
+        draft: circuitDraft,
+        allowFallbackTemplate: false,
+      }),
+    ).rejects.toBeInstanceOf(DiagramSynthesisError);
+  });
+
+  it('supports selective plot_2d diagrams for Physical Chemistry & Math while excluding Solid State and keeping Inorganic Chemistry diagram-free', async () => {
+    expect(GRAPH_PHYSICAL_CHEM_CHAPTERS).toEqual([
+      'Chemical Thermodynamics',
+      'Gaseous State',
+      'Chemical Kinetics',
+      'Ionic Equilibrium',
+      'Electrochemistry',
+      'Solutions',
+      'Atomic Structure',
+    ]);
+    expect(EXCLUDED_PHYSICAL_CHEM_DIAGRAM_CHAPTERS).toEqual(['Solid State']);
+    expect(GRAPH_MATH_CHAPTERS).toEqual([
+      'Area Under Curves',
+      'Conic Sections',
+      'Application of Derivatives',
+      'Functions',
+      'Definite Integration',
+    ]);
+
+    expect(isPhysicalChemGraphEligibleChapter('Chemical Thermodynamics')).toBe(true);
+    expect(isPhysicalChemGraphEligibleChapter('States of Matter')).toBe(true);
+    expect(isPhysicalChemGraphEligibleChapter('Solid State')).toBe(false);
+
+    // Solid State & inorganic_chem are ALWAYS diagram-free even when curve keywords appear
+    expect(
+      requiresQuestionDiagram({
+        questionId: randomUUID(),
+        sub_branch: 'physical_chem',
+        chapter: 'Solid State',
+        statement: 'Sketch the FCC unit cell lattice plot.',
+      }),
+    ).toBe(false);
+    expect(
+      requiresQuestionDiagram({
+        questionId: randomUUID(),
+        sub_branch: 'inorganic_chem',
+        chapter: 'Coordination Compounds',
+        statement: 'Sketch the crystal field splitting curve.',
+      }),
+    ).toBe(false);
+
+    // Graph-heavy Physical Chemistry scenarios trigger diagrams, while pure electrolysis/colligative do not
+    expect(
+      requiresQuestionDiagram({
+        sub_branch: 'physical_chem',
+        chapter: 'Chemical Kinetics',
+        statement: 'From the Arrhenius plot of ln k vs 1/T, find the activation energy.',
+      }),
+    ).toBe(true);
+    expect(
+      requiresQuestionDiagram({
+        sub_branch: 'physical_chem',
+        chapter: 'Ionic Equilibrium',
+        statement: 'Identify the half-equivalence point on the weak acid titration curve.',
+      }),
+    ).toBe(true);
+    expect(
+      requiresQuestionDiagram({
+        sub_branch: 'physical_chem',
+        chapter: 'Electrochemistry',
+        statement: 'Compute mass deposited during Faraday electrolysis with 2 A for 965 s.',
+      }),
+    ).toBe(false);
+    expect(
+      requiresQuestionDiagram({
+        sub_branch: 'math',
+        chapter: 'Area Under Curves',
+        statement: 'Find the area bounded by y = x^2 and y = 2x.',
+      }),
+    ).toBe(true);
+
+    // Inorganic Chemistry remains strictly diagram-free at Stage 3 synthesizeDiagram
+    const inorgSynth = await synthesizeDiagram({
+      questionId: randomUUID(),
+      sub_branch: 'inorganic_chem',
+      diagramPrimitives: {
+        width: 400,
+        height: 260,
+        primitives: [{ type: 'circle', cx: 100, cy: 100, r: 20 }],
+      },
+      existingDiagramSource: '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="10"/></svg>',
+    });
+    expect(inorgSynth.hasDiagram).toBe(false);
+    expect(inorgSynth.diagramSvg).toBeNull();
+
+    // Physical Chemistry plot_2d end-to-end rendering + VLM gate verification via real Docker sandbox
+    const pchemId = randomUUID();
+    const pchemDraft = createMockQuestionDraft({
+      sub_branch: 'physical_chem',
+      subject: 'Chemistry',
+      chapter: 'Chemical Kinetics',
+      statement: 'Evaluate the first-order decay constant from the plot of [A] vs time t.',
+      diagram_source: null,
+    });
+    const gateWriter = createInMemoryGateLogWriter();
+    const stage3 = await executeStage3DiagramAndVlm({
+      questionId: pchemId,
+      draft: pchemDraft,
+      providers: createMockProviders(),
+      diagramPrimitives: {
+        width: 520,
+        height: 340,
+        primitives: [
+          {
+            type: 'plot_2d',
+            title: 'First-order Decay',
+            x_range: [0, 5],
+            y_range: [0, 1.2],
+            x_label: 't (min)',
+            y_label: '[A] (M)',
+            curves: [{ expr: 'exp(-0.5*x)', stroke: '#2563eb', label: '[A] = e^-0.5t' }],
+            markers: [{ x: 1.386, y: 0.5, label: 't_1/2', dashed_to_axes: true }],
+          },
+        ],
+      },
+      gateLogWriter: gateWriter,
+      runSympySandbox,
+    });
+
+    expect(stage3.synthesis.hasDiagram).toBe(true);
+    expect(stage3.synthesis.generatorKind).toBe('sympy_svg');
+    expect(stage3.vlmVerified).toBe(true);
+    expect(stage3.draft.diagram_source).toContain('<svg');
+    expect(stage3.vlmGate.gateLog?.passed).toBe(true);
+  });
+
+  it('documents mandatory angle_arc and parabola in Physics contract and uses angle_arc in fallbacks', async () => {
+    const {
+      PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT,
+      buildFallbackPhysicsDiagramPrimitives,
+    } = await import('../src/stage3/diagram-synthesizer.js');
+
+    expect(PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT).toContain('angle_arc');
+    expect(PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT).toContain('parabola');
+    expect(PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT).toContain('NEVER use raw degree `arc`');
+    expect(PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT).toContain('NEVER use multi-segment `polyline`');
+
+    const inclineSpec = buildFallbackPhysicsDiagramPrimitives({
+      chapter: 'Laws of Motion',
+      statement: 'A block slides down an inclined plane of angle θ.',
+    });
+    expect(inclineSpec.primitives.some((p) => p.type === 'angle_arc')).toBe(true);
+    expect(inclineSpec.primitives.some((p) => p.type === 'arc')).toBe(false);
+
+    const opticsSpec = buildFallbackPhysicsDiagramPrimitives({
+      chapter: 'Ray Optics',
+      statement: 'A light ray refracts through a convex lens.',
+    });
+    expect(opticsSpec.primitives.some((p) => p.type === 'angle_arc')).toBe(true);
   });
 });

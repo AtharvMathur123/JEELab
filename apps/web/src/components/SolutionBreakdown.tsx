@@ -89,17 +89,17 @@ export function SolutionBreakdown({ submission, solutionData }: SolutionBreakdow
   return (
     <section
       aria-label="Solution and grading breakdown"
-      className="mt-6 space-y-4 rounded-2xl border border-slate-200 bg-slate-50/80 p-5"
+      className="mt-6 space-y-4 rounded-2xl border border-slate-200 bg-slate-50/80 p-5 dark:border-slate-800 dark:bg-slate-900/90"
     >
       {submission && (
         <div
           role="status"
           className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 ${
             submission.is_correct
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
               : submission.marks_awarded > 0
-                ? 'border-amber-200 bg-amber-50 text-amber-900'
-                : 'border-rose-200 bg-rose-50 text-rose-900'
+                ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200'
+                : 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200'
           }`}
         >
           <div>
@@ -120,14 +120,14 @@ export function SolutionBreakdown({ submission, solutionData }: SolutionBreakdow
               </span>
             </p>
           </div>
-          <span className="rounded-lg bg-white/80 px-3 py-1.5 font-mono text-sm font-bold shadow-2xs">
+          <span className="rounded-lg bg-white/80 px-3 py-1.5 font-mono text-sm font-bold shadow-2xs dark:bg-slate-900/80 dark:text-slate-100">
             {formatMarks(submission.marks_awarded)} marks
           </span>
         </div>
       )}
 
       {!submission && (
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-sm text-indigo-950">
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-sm text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-200">
           <span className="font-semibold">Official Answer: </span>
           <span className="font-mono font-semibold">
             {formatCorrectAnswer(solutionData.correct_answer, solutionData.numerical_tolerance)}
@@ -136,15 +136,19 @@ export function SolutionBreakdown({ submission, solutionData }: SolutionBreakdow
       )}
 
       <div>
-        <h3 className="text-sm font-semibold text-slate-900">Analytical Summary</h3>
-        <div className="mt-1.5 text-sm text-slate-800">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          Analytical Summary
+        </h3>
+        <div className="mt-1.5 text-sm text-slate-800 dark:text-slate-300">
           <MathText text={solutionData.solution} />
         </div>
       </div>
 
       {sortedSteps.length > 0 && (
         <div className="space-y-2.5">
-          <h3 className="text-sm font-semibold text-slate-900">Step-by-step Derivation</h3>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Step-by-step Derivation
+          </h3>
           <ol className="space-y-2.5">
             {sortedSteps.map((step) => {
               const stepLatex = step.latex
@@ -156,18 +160,20 @@ export function SolutionBreakdown({ submission, solutionData }: SolutionBreakdow
               return (
                 <li
                   key={step.step_number}
-                  className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs"
+                  className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-950/60"
                 >
                   <div className="flex items-baseline gap-2">
-                    <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-100 font-mono text-xs font-bold text-indigo-700">
+                    <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-indigo-100 font-mono text-xs font-bold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
                       {step.step_number}
                     </span>
-                    <h4 className="text-sm font-semibold text-slate-900">{step.title}</h4>
+                    <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {step.title}
+                    </h4>
                   </div>
-                  <div className="mt-1.5 pl-7 text-sm text-slate-700">
+                  <div className="mt-1.5 pl-7 text-sm text-slate-700 dark:text-slate-300">
                     <MathText text={step.explanation} />
                     {stepLatex && (
-                      <div className="mt-1 rounded-lg bg-slate-50 px-3 py-1.5">
+                      <div className="mt-1 rounded-lg bg-slate-50 px-3 py-1.5 dark:bg-slate-900">
                         <MathText text={stepLatex} />
                       </div>
                     )}
@@ -181,14 +187,18 @@ export function SolutionBreakdown({ submission, solutionData }: SolutionBreakdow
 
       {misconceptions.length > 0 && (
         <div className="space-y-2">
-          <h3 className="text-sm font-semibold text-slate-900">Distractor Misconceptions</h3>
-          <ul className="space-y-1.5 text-xs text-slate-700">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Distractor Misconceptions
+          </h3>
+          <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
             {misconceptions.map((item) => (
               <li
                 key={item.key}
-                className="flex flex-wrap items-baseline gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+                className="flex flex-wrap items-baseline gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60"
               >
-                <span className="font-mono font-semibold text-slate-900">{item.label}:</span>
+                <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  {item.label}:
+                </span>
                 <MathText text={item.misconception} inline />
               </li>
             ))}

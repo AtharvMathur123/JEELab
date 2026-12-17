@@ -1,5 +1,5 @@
 import katex from 'katex';
-import { useMemo } from 'react';
+import { Fragment, useMemo, type ReactNode } from 'react';
 import { getSafeDiagramUrl, sanitizeSvgMarkup } from '../lib/sanitize';
 
 type MathSegment =
@@ -9,6 +9,55 @@ type MathSegment =
   | { kind: 'svg'; value: string };
 
 const SVG_BLOCK_REGEX = /<svg\b[^>]*>[\s\S]*?<\/svg>/gi;
+const INLINE_BOLD_REGEX = /\*\*([^*\n]*(?:\*(?!\*)[^*\n]*)*)\*\*/g;
+
+function renderInlineBoldSegments(value: string, segmentKey: number): ReactNode {
+  if (!value.includes('**')) {
+    return value;
+  }
+
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let partIdx = 0;
+  INLINE_BOLD_REGEX.lastIndex = 0;
+
+  let match = INLINE_BOLD_REGEX.exec(value);
+  while (match !== null) {
+    const inner = match[1] ?? '';
+    if (inner.trim().length === 0) {
+      match = INLINE_BOLD_REGEX.exec(value);
+      continue;
+    }
+
+    if (match.index > cursor) {
+      nodes.push(
+        <Fragment key={`${segmentKey}-t-${partIdx++}`}>
+          {value.slice(cursor, match.index)}
+        </Fragment>,
+      );
+    }
+
+    nodes.push(
+      <strong key={`${segmentKey}-b-${partIdx++}`} className="font-semibold">
+        {inner}
+      </strong>,
+    );
+    cursor = match.index + match[0].length;
+    match = INLINE_BOLD_REGEX.exec(value);
+  }
+
+  if (nodes.length === 0) {
+    return value;
+  }
+
+  if (cursor < value.length) {
+    nodes.push(
+      <Fragment key={`${segmentKey}-t-${partIdx}`}>{value.slice(cursor)}</Fragment>,
+    );
+  }
+
+  return nodes;
+}
 
 function isEscaped(source: string, index: number): boolean {
   let backslashes = 0;
@@ -155,7 +204,7 @@ export function DiagramSvg({
 
   return (
     <figure
-      className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs ${className}`.trim()}
+      className={`rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:shadow-inner ${className}`.trim()}
     >
       {sanitizedMarkup ? (
         <div
@@ -197,7 +246,7 @@ export function MathText({
 
   const renderedSegments = segments.map((seg, idx) => {
     if (seg.kind === 'text') {
-      return <span key={idx}>{seg.value}</span>;
+      return <span key={idx}>{renderInlineBoldSegments(seg.value, idx)}</span>;
     }
 
     if (seg.kind === 'svg') {
@@ -216,7 +265,7 @@ export function MathText({
       return (
         <code
           key={idx}
-          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-rose-700"
+          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-rose-700 dark:bg-slate-800 dark:text-rose-300"
         >
           {seg.value}
         </code>

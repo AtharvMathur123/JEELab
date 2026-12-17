@@ -8,6 +8,7 @@ import {
   PyqBlueprintSchema,
   SUB_BRANCH_TO_ROUTE,
   SUB_BRANCH_TO_SUBJECT,
+  SubBranchSchema,
   isOutOfSyllabusTopic,
   type AtomicConcept,
   type ConceptCategory,
@@ -18,6 +19,7 @@ import {
   type QuestionType,
   type SubBranch,
 } from '@jeelab/shared';
+import { z } from 'zod';
 
 export class IdeationSamplingError extends Error {
   readonly retryable = false as const;
@@ -35,6 +37,21 @@ export interface SqlQueryable {
   query(sql: string, params?: any[]): Promise<{ rows: any[] }>;
 }
 
+export interface ChapterPyqWeight {
+  readonly sub_branch: SubBranch;
+  readonly chapter: string;
+  readonly pyq_count: number;
+}
+
+export const ChapterPyqWeightSchema: z.ZodType<ChapterPyqWeight> = z.object({
+  sub_branch: SubBranchSchema,
+  chapter: z.string().trim().min(1),
+  pyq_count: z.coerce.number().int().min(0),
+});
+
+export const RECENT_PUBLISHED_STEMS_LIMIT = 8;
+export const RECENT_PUBLISHED_STEM_MAX_CHARS = 200;
+
 export interface IdeationDataSource {
   fetchActiveConcepts(params: {
     sub_branch: SubBranch;
@@ -49,6 +66,14 @@ export interface IdeationDataSource {
     chapter?: string;
     limit?: number;
   }): Promise<readonly InorganicKnowledgeChunk[]>;
+  fetchChapterPyqWeights?(params: {
+    sub_branch: SubBranch;
+  }): Promise<readonly ChapterPyqWeight[]>;
+  fetchRecentPublishedStems?(params: {
+    sub_branch: SubBranch;
+    chapter: string;
+    limit?: number;
+  }): Promise<readonly string[]>;
   incrementBlueprintUsage?(blueprintId: string): Promise<void>;
 }
 
@@ -56,6 +81,8 @@ export interface InMemoryIdeationPool {
   concepts: readonly unknown[];
   blueprints: readonly unknown[];
   inorganicChunks?: readonly unknown[];
+  chapterPyqWeights?: readonly unknown[];
+  publishedQuestions?: readonly unknown[];
 }
 
 export interface SubjectCompositionRule {
@@ -121,6 +148,7 @@ export const SUBJECT_COMPOSITION_RULES: Record<SubBranch, SubjectCompositionRule
 export interface SampleIdeationOptions {
   strictChapter?: boolean;
   trackBlueprintUsage?: boolean;
+  rng?: () => number;
 }
 
 const DEFAULT_QUESTION_TYPES_BY_BRANCH: Record<SubBranch, readonly QuestionType[]> = {
@@ -209,6 +237,158 @@ function projectSafeInorganicChunk(raw: unknown): InorganicKnowledgeChunk | null
   return parsed.success ? parsed.data : null;
 }
 
+function projectSafeChapterWeight(raw: unknown): ChapterPyqWeight | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const r = raw as Record<string, unknown>;
+  const parsed = ChapterPyqWeightSchema.safeParse({
+    sub_branch: r.sub_branch,
+    chapter: r.chapter,
+    pyq_count: r.pyq_count,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
+function clampRecentStemsLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return RECENT_PUBLISHED_STEMS_LIMIT;
+  }
+  return Math.max(1, Math.min(Math.trunc(limit), RECENT_PUBLISHED_STEMS_LIMIT));
+}
+
+/**
+ * Collapses whitespace, strips inline `<svg>` markup, and truncates a question
+ * stem/title to at most `maxChars` characters (default 200).
+ */
+export function normalizePublishedStem(
+  raw: unknown,
+  maxChars = RECENT_PUBLISHED_STEM_MAX_CHARS,
+): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const safeMax = Math.max(1, Math.trunc(maxChars));
+  const cleaned = raw
+    .replace(/<\?xml[^?]*\?>\s*/gi, '')
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, '[diagram]')
+    .replace(/<svg\b[\s\S]*/gi, '[diagram]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  return cleaned.length <= safeMax ? cleaned : cleaned.slice(0, safeMax).trimEnd();
+}
+
+function deduplicateRecentStems(
+  rawCandidates: readonly unknown[],
+  limit: number,
+): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of rawCandidates) {
+    const stem = normalizePublishedStem(candidate, RECENT_PUBLISHED_STEM_MAX_CHARS);
+    if (!stem) {
+      continue;
+    }
+    const key = stem.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(stem);
+    if (unique.length >= limit) {
+      break;
+    }
+  }
+  return unique;
+}
+
+/**
+ * Fetches up to `limit` (default 8, max 8) first-200-char stems of the most
+ * recently `published` questions in `(sub_branch, chapter)` from `public.questions`.
+ */
+export async function fetchRecentPublishedStemsFromDb(
+  db: SqlQueryable,
+  params: {
+    sub_branch: SubBranch;
+    chapter: string;
+    limit?: number;
+  },
+): Promise<string[]> {
+  const safeLimit = clampRecentStemsLimit(params.limit);
+  const result = await db.query(
+    `SELECT LEFT(statement, 400) AS statement
+     FROM public.questions
+     WHERE status = 'published'
+       AND sub_branch = $1
+       AND chapter = $2
+     ORDER BY updated_at DESC, created_at DESC, id DESC
+     LIMIT $3`,
+    [params.sub_branch, params.chapter, safeLimit],
+  );
+  return deduplicateRecentStems(
+    result.rows.map((row) => {
+      if (typeof row === 'string') {
+        return row;
+      }
+      if (!row || typeof row !== 'object') {
+        return null;
+      }
+      const r = row as Record<string, unknown>;
+      return r.stem ?? r.statement ?? r.title ?? r.topic ?? null;
+    }),
+    safeLimit,
+  );
+}
+
+/**
+ * Loads positive PYQ weights for a `sub_branch` from `public.chapter_pyq_weights`.
+ */
+export async function loadChapterPyqWeightsFromDb(
+  db: SqlQueryable,
+  subBranch: SubBranch,
+): Promise<ChapterPyqWeight[]> {
+  const result = await db.query(
+    `SELECT sub_branch::text AS sub_branch, chapter, pyq_count
+     FROM public.chapter_pyq_weights
+     WHERE sub_branch = $1
+       AND pyq_count > 0
+     ORDER BY pyq_count DESC, chapter ASC`,
+    [subBranch],
+  );
+  return result.rows
+    .map(projectSafeChapterWeight)
+    .filter((item): item is ChapterPyqWeight => item !== null);
+}
+
+/**
+ * Selects a chapter with exact probability `weight / sum(weights)` using `rng`.
+ */
+export function sampleChapterByWeight(
+  entries: ReadonlyArray<{ chapter: string; weight: number }>,
+  rng: () => number,
+): string {
+  const positive = entries.filter(
+    (entry) => Number.isFinite(entry.weight) && entry.weight > 0,
+  );
+  if (positive.length === 0) {
+    throw new Error('sampleChapterByWeight requires at least one entry with positive weight');
+  }
+
+  const totalWeight = positive.reduce((sum, entry) => sum + entry.weight, 0);
+  const u = Math.min(Math.max(rng(), 0), 1 - Number.EPSILON);
+  let remaining = u * totalWeight;
+  for (const entry of positive) {
+    remaining -= entry.weight;
+    if (remaining < 0) {
+      return entry.chapter;
+    }
+  }
+  return positive[positive.length - 1]!.chapter;
+}
+
 /**
  * Postgres-backed ideation data source querying ONLY `atomic_concepts`
  * (`syllabus_year = CURRENT_SYLLABUS_YEAR AND is_active = true`),
@@ -249,6 +429,7 @@ export function createPostgresIdeationDataSource(db: SqlQueryable): IdeationData
       const result = await db.query(
         `SELECT id, chapter, source, fact_text
          FROM public.inorganic_knowledge_base
+         WHERE source = 'NCERT'
          ORDER BY CASE WHEN $1::text IS NOT NULL AND chapter = $1 THEN 0 ELSE 1 END ASC, id ASC
          LIMIT $2`,
         [chapter ?? null, safeLimit],
@@ -256,6 +437,14 @@ export function createPostgresIdeationDataSource(db: SqlQueryable): IdeationData
       return result.rows
         .map(projectSafeInorganicChunk)
         .filter((item): item is InorganicKnowledgeChunk => item !== null);
+    },
+
+    async fetchChapterPyqWeights({ sub_branch }) {
+      return loadChapterPyqWeightsFromDb(db, sub_branch);
+    },
+
+    async fetchRecentPublishedStems({ sub_branch, chapter, limit }) {
+      return fetchRecentPublishedStemsFromDb(db, { sub_branch, chapter, limit });
     },
 
     async incrementBlueprintUsage(blueprintId: string) {
@@ -286,6 +475,9 @@ export function createInMemoryIdeationDataSource(
   const inorganicChunks = (pool.inorganicChunks ?? [])
     .map(projectSafeInorganicChunk)
     .filter((item): item is InorganicKnowledgeChunk => item !== null);
+  const chapterPyqWeights = (pool.chapterPyqWeights ?? [])
+    .map(projectSafeChapterWeight)
+    .filter((item): item is ChapterPyqWeight => item !== null);
 
   return {
     async fetchActiveConcepts({ sub_branch, syllabus_year }) {
@@ -310,6 +502,60 @@ export function createInMemoryIdeationDataSource(
       const sameChapter = inorganicChunks.filter((c) => c.chapter === chapter);
       const others = inorganicChunks.filter((c) => c.chapter !== chapter);
       return [...sameChapter, ...others];
+    },
+
+    async fetchChapterPyqWeights({ sub_branch }) {
+      return chapterPyqWeights
+        .filter((w) => w.sub_branch === sub_branch && w.pyq_count > 0)
+        .sort((a, b) => b.pyq_count - a.pyq_count || a.chapter.localeCompare(b.chapter));
+    },
+
+    async fetchRecentPublishedStems({ sub_branch, chapter, limit }) {
+      const safeLimit = clampRecentStemsLimit(limit);
+      const rawPublished = pool.publishedQuestions ?? [];
+      const matching: Array<{ stem: string; sortTime: number; order: number }> = [];
+
+      for (let i = 0; i < rawPublished.length; i += 1) {
+        const raw = rawPublished[i];
+        if (!raw || typeof raw !== 'object') {
+          continue;
+        }
+        const r = raw as Record<string, unknown>;
+        if (r.sub_branch !== sub_branch || r.chapter !== chapter) {
+          continue;
+        }
+        const status = r.status === undefined ? 'published' : String(r.status);
+        if (status !== 'published') {
+          continue;
+        }
+        const stem = normalizePublishedStem(
+          r.stem ?? r.statement ?? r.title ?? r.topic,
+          RECENT_PUBLISHED_STEM_MAX_CHARS,
+        );
+        if (!stem) {
+          continue;
+        }
+        const tsSource = r.updated_at ?? r.created_at;
+        const parsedTs =
+          tsSource instanceof Date
+            ? tsSource.getTime()
+            : typeof tsSource === 'number'
+              ? tsSource
+              : typeof tsSource === 'string'
+                ? Date.parse(tsSource)
+                : Number.NaN;
+        matching.push({
+          stem,
+          sortTime: Number.isFinite(parsedTs) ? parsedTs : 0,
+          order: i,
+        });
+      }
+
+      matching.sort((a, b) => b.sortTime - a.sortTime || b.order - a.order);
+      return deduplicateRecentStems(
+        matching.map((entry) => entry.stem),
+        safeLimit,
+      );
     },
   };
 }
@@ -485,42 +731,109 @@ export async function sampleIdeationComposition(
   }
 
   const seed = validatedRequest.seed ?? randomInt(0, 0x7fff_ffff);
-  const rng = createSeededRng(seed);
+  const rng = options.rng ?? createSeededRng(seed);
 
   const rawBlueprints = await dataSource.fetchBlueprints({
     sub_branch: subBranch,
     chapter: validatedRequest.chapter,
   });
-  const blueprint = selectBlueprint({
-    blueprints: rawBlueprints,
-    subBranch,
-    requestedChapter: validatedRequest.chapter,
-    strictChapter,
-    rng,
-  });
 
-  const targetChapter = validatedRequest.chapter ?? blueprint.chapter;
+  const normalizeActiveConcepts = (rawList: readonly AtomicConcept[]) =>
+    deduplicateConcepts(
+      rawList
+        .map(projectSafeAtomicConcept)
+        .filter((c): c is AtomicConcept => c !== null)
+        .filter(
+          (c) =>
+            c.sub_branch === subBranch &&
+            c.syllabus_year === CURRENT_SYLLABUS_YEAR &&
+            c.is_active === true &&
+            !isOutOfSyllabusTopic(c.concept_name, subBranch) &&
+            !isOutOfSyllabusTopic(c.chapter, subBranch),
+        ),
+    );
 
-  const rawConcepts = await dataSource.fetchActiveConcepts({
-    sub_branch: subBranch,
-    syllabus_year: CURRENT_SYLLABUS_YEAR,
-    chapter: targetChapter,
-  });
+  let targetChapter: string;
+  let blueprint: PyqBlueprint;
+  let syllabusLockedConcepts: AtomicConcept[];
 
-  // Defense-in-depth filtering even if a custom dataSource fails to apply SQL filters.
-  const syllabusLockedConcepts = deduplicateConcepts(
-    rawConcepts
-      .map(projectSafeAtomicConcept)
-      .filter((c): c is AtomicConcept => c !== null)
-      .filter(
-        (c) =>
-          c.sub_branch === subBranch &&
-          c.syllabus_year === CURRENT_SYLLABUS_YEAR &&
-          c.is_active === true &&
-          !isOutOfSyllabusTopic(c.concept_name, subBranch) &&
-          !isOutOfSyllabusTopic(c.chapter, subBranch),
-      ),
-  );
+  if (!validatedRequest.chapter) {
+    // Load active concepts first so chapter weights strictly intersect active chapters across all sub-branches
+    const rawConcepts = await dataSource.fetchActiveConcepts({
+      sub_branch: subBranch,
+      syllabus_year: CURRENT_SYLLABUS_YEAR,
+    });
+    syllabusLockedConcepts = normalizeActiveConcepts(rawConcepts);
+
+    const activeChapters = [
+      ...new Set(syllabusLockedConcepts.map((c) => c.chapter)),
+    ].sort((a, b) => a.localeCompare(b));
+
+    if (activeChapters.length === 0) {
+      throw new IdeationSamplingError(
+        `Sub-branch "${subBranch}" requires active ${CURRENT_SYLLABUS_YEAR} concepts`,
+        subBranch,
+      );
+    }
+
+    const activeChapterSet = new Set(activeChapters);
+    const rawWeights = dataSource.fetchChapterPyqWeights
+      ? await dataSource.fetchChapterPyqWeights({ sub_branch: subBranch })
+      : [];
+
+    const weightByChapter = new Map<string, number>();
+    for (const rawWeight of rawWeights) {
+      const parsedWeight = projectSafeChapterWeight(rawWeight);
+      if (
+        parsedWeight &&
+        parsedWeight.sub_branch === subBranch &&
+        parsedWeight.pyq_count > 0 &&
+        activeChapterSet.has(parsedWeight.chapter) &&
+        !isOutOfSyllabusTopic(parsedWeight.chapter, subBranch)
+      ) {
+        weightByChapter.set(parsedWeight.chapter, parsedWeight.pyq_count);
+      }
+    }
+
+    const weightedEntries = activeChapters
+      .map((ch) => ({ chapter: ch, weight: weightByChapter.get(ch) ?? 0 }))
+      .filter((entry) => entry.weight > 0);
+
+    targetChapter =
+      weightedEntries.length > 0
+        ? sampleChapterByWeight(weightedEntries, rng)
+        : sampleChapterByWeight(
+            activeChapters.map((ch) => ({ chapter: ch, weight: 1 })),
+            rng,
+          );
+
+    blueprint = selectBlueprint({
+      blueprints: rawBlueprints,
+      subBranch,
+      requestedChapter: targetChapter,
+      strictChapter: false,
+      rng,
+    });
+  } else {
+    blueprint = selectBlueprint({
+      blueprints: rawBlueprints,
+      subBranch,
+      requestedChapter: validatedRequest.chapter,
+      strictChapter,
+      rng,
+    });
+
+    targetChapter = validatedRequest.chapter ?? blueprint.chapter;
+
+    const rawConcepts = await dataSource.fetchActiveConcepts({
+      sub_branch: subBranch,
+      syllabus_year: CURRENT_SYLLABUS_YEAR,
+      chapter: targetChapter,
+    });
+
+    // Defense-in-depth filtering even if a custom dataSource fails to apply SQL filters.
+    syllabusLockedConcepts = normalizeActiveConcepts(rawConcepts);
+  }
 
   const rule = SUBJECT_COMPOSITION_RULES[subBranch];
 

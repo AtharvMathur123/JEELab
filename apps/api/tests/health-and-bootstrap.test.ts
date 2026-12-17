@@ -53,6 +53,11 @@ describe('Task 4.1: Fastify BFF bootstrap, DB pool, rate limiting, and /health',
   it('connects DB pool under least-privilege jeelab_bff role and enforces Rule 7 RLS', async () => {
     const env = createTestEnv();
     expect(resolveBffPostgresRole(env.DATABASE_URL)).toBe('jeelab_bff');
+    expect(
+      resolveBffPostgresRole(
+        'postgresql://postgres.ivztfrcocrutjmgmqowb:pass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+      ),
+    ).toBe('jeelab_bff');
     expect(resolveBffPostgresRole('postgresql://custom_bff:pass@localhost:5432/db')).toBeNull();
     expect(resolveBffPostgresRole(env.DATABASE_URL, 'none')).toBeNull();
 

@@ -38,10 +38,10 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Student Practice Arena
           </h1>
-          <p className="mt-1 text-sm text-slate-600">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
             Solve verified JEE Advanced problems across Physics, Chemistry, and Mathematics.
           </p>
         </div>
@@ -60,13 +60,13 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
       {quarantineNotice && (
         <div
           role="status"
-          className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+          className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200"
         >
           <span>{quarantineNotice}</span>
           <button
             type="button"
             onClick={() => setQuarantineNotice(null)}
-            className="text-xs font-semibold text-amber-800 underline"
+            className="text-xs font-semibold text-amber-800 underline dark:text-amber-300"
           >
             Dismiss
           </button>
@@ -77,11 +77,11 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
         {/* Question list sidebar */}
         <aside aria-label="Published question list" className="space-y-3 lg:col-span-4">
           <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Problems ({totalCount})
             </h2>
             {questionsQuery.isFetching && !questionsQuery.isLoading && (
-              <span className="text-xs text-slate-400">Refreshing…</span>
+              <span className="text-xs text-slate-400 dark:text-slate-500">Refreshing…</span>
             )}
           </div>
 
@@ -90,23 +90,25 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
               {[0, 1, 2].map((idx) => (
                 <div
                   key={idx}
-                  className="h-24 animate-pulse rounded-2xl border border-slate-200 bg-white"
+                  className="h-24 animate-pulse rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
                 />
               ))}
             </div>
           ) : questionsQuery.isError ? (
             <div
               role="alert"
-              className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
+              className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200"
             >
               {questionsQuery.error instanceof Error
                 ? questionsQuery.error.message
                 : 'Failed to load published questions.'}
             </div>
           ) : items.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center">
-              <p className="text-sm font-medium text-slate-800">No published questions match</p>
-              <p className="mt-1 text-xs text-slate-500">
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center dark:border-slate-700 dark:bg-slate-900">
+              <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                No published questions match
+              </p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Try clearing filters or selecting another chapter.
               </p>
             </div>
@@ -122,26 +124,26 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
                       aria-current={isSelected ? 'true' : undefined}
                       className={`w-full rounded-2xl border p-4 text-left transition ${
                         isSelected
-                          ? 'border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600/20 shadow-xs'
-                          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+                          ? 'border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600/20 shadow-xs dark:border-indigo-500 dark:bg-indigo-950/50 dark:ring-indigo-500/30'
+                          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800/70'
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="text-xs font-semibold text-indigo-700">
+                        <span className="text-xs font-semibold text-indigo-700 dark:text-indigo-400">
                           {item.subject} · {item.chapter}
                         </span>
                         <div className="flex items-center gap-1.5">
                           {item.has_diagram && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                               Diagram
                             </span>
                           )}
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                             {item.question_type.replace('_', ' ')}
                           </span>
                         </div>
                       </div>
-                      <div className="mt-2 line-clamp-2 text-xs text-slate-700">
+                      <div className="mt-2 line-clamp-2 text-xs text-slate-700 dark:text-slate-300">
                         <MathText text={item.statement} inline />
                       </div>
                     </button>
@@ -152,23 +154,23 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
           )}
 
           {totalPages > 1 && (
-            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
               <button
                 type="button"
                 disabled={currentPage <= 1}
                 onClick={() => setFilters((prev) => ({ ...prev, page: currentPage - 1 }))}
-                className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Previous
               </button>
-              <span className="font-medium text-slate-600">
+              <span className="font-medium text-slate-600 dark:text-slate-400">
                 Page {currentPage} of {totalPages}
               </span>
               <button
                 type="button"
                 disabled={currentPage >= totalPages}
                 onClick={() => setFilters((prev) => ({ ...prev, page: currentPage + 1 }))}
-                className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Next
               </button>
@@ -179,15 +181,15 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
         {/* Active problem card */}
         <section aria-label="Active question workspace" className="lg:col-span-8">
           {!activeQuestionId ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
               Select a published question from the list to begin solving.
             </div>
           ) : detailQuery.isLoading ? (
-            <div className="h-96 animate-pulse rounded-2xl border border-slate-200 bg-white p-6" />
+            <div className="h-96 animate-pulse rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900" />
           ) : detailQuery.isError ? (
             <div
               role="alert"
-              className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-800"
+              className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200"
             >
               {detailQuery.error instanceof Error
                 ? detailQuery.error.message

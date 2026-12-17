@@ -306,7 +306,7 @@ describe('Phase 1 pgvector HNSW Indexes & Similarity RPCs', () => {
     }
   });
 
-  it('detects max_pyq_similarity > 0.78 threshold violations and returns 0.0 when archive is empty', async () => {
+  it('detects max_pyq_similarity > 0.85 threshold violations and returns 0.0 when archive is empty', async () => {
     const pyqIds: string[] = [];
     const queryVec = makeBasisVector(10);
 
@@ -332,14 +332,14 @@ describe('Phase 1 pgvector HNSW Indexes & Similarity RPCs', () => {
         [queryVec],
       );
       expect(safeCheck.rows[0]!.max_pyq_similarity).toBeCloseTo(0.65, 5);
-      expect(safeCheck.rows[0]!.max_pyq_similarity).toBeLessThanOrEqual(0.78);
+      expect(safeCheck.rows[0]!.max_pyq_similarity).toBeLessThanOrEqual(0.85);
 
-      // Insert PYQ right at 0.78 boundary
+      // Insert PYQ right at 0.85 boundary
       const boundaryRes = await pool.query<{ id: string }>(
         `INSERT INTO public.pyq_archive (subject, year, embedding)
          VALUES ('Physics', 2021, $1::vector)
          RETURNING id`,
-        [makeUnitVectorInPlane(10, 12, 0.78)],
+        [makeUnitVectorInPlane(10, 12, 0.85)],
       );
       pyqIds.push(boundaryRes.rows[0]!.id);
 
@@ -347,9 +347,9 @@ describe('Phase 1 pgvector HNSW Indexes & Similarity RPCs', () => {
         `SELECT public.max_pyq_similarity($1::vector) AS max_pyq_similarity`,
         [queryVec],
       );
-      expect(boundaryCheck.rows[0]!.max_pyq_similarity).toBeCloseTo(0.78, 5);
+      expect(boundaryCheck.rows[0]!.max_pyq_similarity).toBeCloseTo(0.85, 5);
 
-      // Insert PYQ exceeding 0.78 ceiling (0.86)
+      // Insert PYQ exceeding 0.85 ceiling (0.86)
       const violationRes = await pool.query<{ id: string }>(
         `INSERT INTO public.pyq_archive (subject, year, embedding)
          VALUES ('Physics', 2024, $1::vector)
@@ -363,7 +363,7 @@ describe('Phase 1 pgvector HNSW Indexes & Similarity RPCs', () => {
         [queryVec],
       );
       expect(violationCheck.rows[0]!.max_pyq_similarity).toBeCloseTo(0.86, 5);
-      expect(violationCheck.rows[0]!.max_pyq_similarity).toBeGreaterThan(0.78);
+      expect(violationCheck.rows[0]!.max_pyq_similarity).toBeGreaterThan(0.85);
     } finally {
       if (pyqIds.length > 0) {
         await pool.query(

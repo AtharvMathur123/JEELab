@@ -19,9 +19,13 @@ import {
 } from '@jeelab/sandbox-orchestrator';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
 import {
+  deriveTargetLayoutFromOptionKeyMap,
+  extractVerifiedOptionKeyMap,
+  getParagraphCorrectAnswerMismatch,
   rollTargetAnswerLayout,
   type LlmResponseMetadata,
   type PipelineProviders,
+  type TargetAnswerLayout,
   type VerificationModelSpec,
 } from '../llm/provider.js';
 import { normalizeDraftLatex } from '../stage4/structural-validator.js';
@@ -59,6 +63,7 @@ export interface RdkitWorkerInput {
   runRdkitSandbox?: typeof runRdkitSandbox;
   maxRecursiveIterations?: number;
   sandboxOptions?: SandboxExecutionOptions;
+  recentPublishedStems?: readonly string[];
 }
 
 export interface RdkitWorkerResult {
@@ -149,6 +154,16 @@ export function buildRdkitSandboxInputFromPayload(
   payload: NonNullable<VerificationModelSpec['rdkit_payload']>,
   cipCap: number = MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
 ): RdkitSandboxInput {
+  if (
+    Array.isArray(payload.steps) &&
+    payload.steps.length === 0 &&
+    (!payload.reaction_smarts || payload.reaction_smarts.trim().length === 0)
+  ) {
+    throw new RdkitVerificationError(
+      'rdkit_payload.steps cannot be empty; provide at least 1 reaction step object or a non-empty reaction_smarts',
+      { failureStage: 'stage2_code_model', errorType: 'ValidationError' },
+    );
+  }
   const designatedStem = extractDesignatedStemSmiles(payload);
   return {
     question_type: questionType,
@@ -156,7 +171,7 @@ export function buildRdkitSandboxInputFromPayload(
     stem_smiles: payload.stem_smiles,
     molecules: payload.molecules,
     reaction_smarts: payload.reaction_smarts,
-    steps: payload.steps,
+    ...(payload.steps && payload.steps.length > 0 ? { steps: payload.steps } : {}),
     options_smiles: payload.options_smiles,
     correct_answer_smiles: payload.correct_answer_smiles,
     render_svg: Boolean(payload.render_svg) && designatedStem.length > 0,
@@ -287,18 +302,29 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     rawSandboxResult,
   );
 
-  // Roll uniform target answer key(s) so prose options are not biased toward 'A'
-  const answerLayout = rollTargetAnswerLayout({
+  const rawSandboxRecord = rawSandboxResult as unknown as Record<string, unknown>;
+  const verifiedOptionKeyMap = extractVerifiedOptionKeyMap({
     questionType: modelSpec.question_type,
+    sandboxOutput: rawSandboxRecord,
     modelSpec,
   });
+  const lockedLayout: TargetAnswerLayout | null = deriveTargetLayoutFromOptionKeyMap(
+    modelSpec.question_type,
+    verifiedOptionKeyMap,
+  );
+  const answerLayout =
+    lockedLayout ??
+    rollTargetAnswerLayout({
+      questionType: modelSpec.question_type,
+      modelSpec,
+    });
 
   // Prose wrapping ONLY after RDKit sanitization, reaction transforms, and CIP pass
   const proseRes = await params.providers.generator.wrapVerifiedProblemProse(
     {
       composition,
       modelSpec,
-      sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
+      sandboxOutput: rawSandboxRecord,
       diagramSvg: renderedSvg,
       ...answerLayout,
     },
@@ -310,12 +336,53 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     },
   );
 
+  const mergedVerificationOutput: Record<string, unknown> = {
+    ...(proseRes.data.verification_output ?? {}),
+    ...(lockedLayout && verifiedOptionKeyMap?.correct_keys
+      ? { correct_keys: verifiedOptionKeyMap.correct_keys }
+      : {}),
+    ...(lockedLayout && verifiedOptionKeyMap?.options
+      ? { options: verifiedOptionKeyMap.options }
+      : {}),
+  };
+
   const draft = normalizeDraftLatex(
     QuestionDraftSchema.parse({
       ...proseRes.data,
+      verification_output: mergedVerificationOutput,
       diagram_source: renderedSvg,
     }),
   );
+
+  if (
+    lockedLayout &&
+    ((draft.question_type === 'single_choice' ||
+      (draft.question_type === 'match_list' && typeof draft.correct_answer === 'string')) &&
+    lockedLayout.targetCorrectKey
+      ? draft.correct_answer !== lockedLayout.targetCorrectKey
+      : draft.question_type === 'multi_correct' && lockedLayout.targetCorrectKeys
+        ? (() => {
+            const exp = [...lockedLayout.targetCorrectKeys].sort();
+            const act = Array.isArray(draft.correct_answer)
+              ? [...draft.correct_answer].map((k) => String(k).trim()).sort()
+              : [];
+            return exp.length !== act.length || !exp.every((k, i) => k === act[i]);
+          })()
+        : false)
+  ) {
+    throw new RdkitVerificationError(
+      `Wrapped draft correct_answer (${JSON.stringify(draft.correct_answer)}) mismatches RDKit-verified keys (${JSON.stringify(verifiedOptionKeyMap?.correct_keys)})`,
+      { failureStage: 'stage2_prose_consistency', errorType: 'ValidationError' },
+    );
+  }
+
+  const paragraphMismatch = getParagraphCorrectAnswerMismatch(draft);
+  if (paragraphMismatch) {
+    throw new RdkitVerificationError(paragraphMismatch, {
+      failureStage: 'stage2_prose_consistency',
+      errorType: 'ValidationError',
+    });
+  }
 
   if (draft.verification_route !== 'rdkit') {
     throw new RdkitVerificationError(
@@ -380,7 +447,12 @@ export async function runRdkitWorker(input: RdkitWorkerInput): Promise<RdkitWork
 
   // 1. Generate SMILES / reaction model specification BEFORE prose wrapping
   const modelRes = await input.providers.generator.generateVerificationModel(
-    { composition },
+    {
+      composition,
+      ...(input.recentPublishedStems && input.recentPublishedStems.length > 0
+        ? { recentPublishedStems: input.recentPublishedStems }
+        : {}),
+    },
     {
       questionId: composition.questionId,
       batchId: composition.batchId,

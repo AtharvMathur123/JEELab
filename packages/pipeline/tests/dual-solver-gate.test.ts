@@ -516,4 +516,111 @@ describe('Task 3.7 (dual-solver): Stage 4 Assumption-First Dual Solvers & Symbol
     expect(solverMatchesStage2Answer(paragraphDraft, { q1: 'A', q2: 1.005 })).toBe(true);
     expect(solverMatchesStage2Answer(paragraphDraft, { q1: 'A', q2: 1.2 })).toBe(false);
   });
+
+  it('runs Solver A and Pro Solver B concurrently in parallel even when Solver A disagrees (returning full Solver B reasoning)', async () => {
+    const questionId = randomUUID();
+    const draft = createMockQuestionDraft({
+      sub_branch: 'physics',
+      question_type: 'numerical',
+      correct_answer: 12,
+      numerical_tolerance: { min: 11.9, max: 12.1 },
+    });
+
+    // 1. Solver A disagrees AND Solver B runs concurrently -> returns disagreement from both solvers
+    const solveBlindBWrongSpy = vi.fn(async () =>
+      createMockSolverPayload({
+        solver_id: 'solver_b',
+        model: 'gemini-3.1-pro-preview',
+        final_answer: 12,
+      }),
+    );
+    const gateWriterWrong = createInMemoryGateLogWriter();
+    const wrongProviders = createMockProviders({
+      solverAModel: 'gemini-3.8-flash',
+      solverBModel: 'gemini-3.1-pro-preview',
+      solveBlindA: () =>
+        createMockSolverPayload({
+          solver_id: 'solver_a',
+          model: 'gemini-3.8-flash',
+          final_answer: 99,
+        }),
+      solveBlindB: solveBlindBWrongSpy,
+    });
+
+    const wrongOut = await runDualSolverGate({
+      questionId,
+      draft,
+      providers: { solverA: wrongProviders.solverA, solverB: wrongProviders.solverB },
+      runSympySandbox: createPassingMockSandbox(),
+      gateLogWriter: gateWriterWrong,
+    });
+    expect(wrongOut.passed).toBe(false);
+    expect(wrongOut.route_to_repair).toBe(true);
+    expect(solveBlindBWrongSpy).toHaveBeenCalledTimes(1);
+    expect(wrongOut.solver_b_output.final_answer).toBe(12);
+    expect(wrongOut.discrepancy_summary).toContain('Solver A answered 99 != Stage 2 12');
+
+    // 2. Concurrent Promise.all execution verifies Solver B starts before Solver A resolves
+    let resolveA!: (val: ReturnType<typeof createMockSolverPayload>) => void;
+    let solverBStartedWhileAPending = false;
+    const parallelGate = runDualSolverGate({
+      questionId,
+      draft,
+      providers: {
+        solverA: {
+          solverId: 'solver_a',
+          model: 'gemini-3.8-flash',
+          solveBlind: () =>
+            new Promise<ReturnType<typeof createMockSolverPayload>>((resolve) => {
+              resolveA = resolve;
+            }).then((data) => ({
+              data,
+              meta: {
+                model: 'gemini-3.8-flash',
+                role: 'solver_a' as const,
+                stage: 'stage4_solver_a',
+                latencyMs: 1,
+                usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+                estimatedCostUsd: 0.001,
+              },
+            })),
+        },
+        solverB: {
+          solverId: 'solver_b',
+          model: 'gemini-3.1-pro-preview',
+          solveBlind: async () => {
+            solverBStartedWhileAPending = true;
+            return {
+              data: createMockSolverPayload({
+                solver_id: 'solver_b',
+                model: 'gemini-3.1-pro-preview',
+                final_answer: 12,
+              }),
+              meta: {
+                model: 'gemini-3.1-pro-preview',
+                role: 'solver_b' as const,
+                stage: 'stage4_solver_b',
+                latencyMs: 1,
+                usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+                estimatedCostUsd: 0.002,
+              },
+            };
+          },
+        },
+      },
+      runSympySandbox: createPassingMockSandbox(),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(solverBStartedWhileAPending).toBe(true);
+    resolveA(
+      createMockSolverPayload({
+        solver_id: 'solver_a',
+        model: 'gemini-3.8-flash',
+        final_answer: 12,
+      }),
+    );
+    const parallelOut = await parallelGate;
+    expect(parallelOut.passed).toBe(true);
+    expect(parallelOut.agreement_type).toBe('unanimous');
+  });
 });

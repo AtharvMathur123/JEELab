@@ -1,6 +1,21 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+/* Ensure KaTeX formulas inherit crisp light foreground colors inside dark containers. */
+.dark .katex {
+  color: inherit;
+}
+
 /* Prevent background page scrolling while native modal dialogs are open. */
 dialog:modal {
   overscroll-behavior: contain;
@@ -11,6 +26,10 @@ dialog::backdrop {
   backdrop-filter: blur(3px);
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+.dark dialog::backdrop {
+  background-color: rgb(2 6 23 / 0.72);
 }
 
 /* Keep KaTeX display formulas scrollable on narrow viewports without breaking layout. */

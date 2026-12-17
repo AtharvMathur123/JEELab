@@ -46,6 +46,7 @@ export interface RagFactWorkerInput {
   composition: IdeationComposition;
   providers: Pick<PipelineProviders, 'generator' | 'judge'>;
   costTracker?: QuestionCostTracker;
+  recentPublishedStems?: readonly string[];
 }
 
 export interface RagFactWorkerResult {
@@ -59,8 +60,38 @@ export interface RagFactWorkerResult {
 }
 
 /**
+ * Filters retrieved `inorganic_knowledge_base` chunks down to NCERT-only entries.
+ */
+export function filterNcertInorganicChunks(
+  chunks: readonly InorganicKnowledgeChunk[],
+): InorganicKnowledgeChunk[] {
+  return chunks.filter((chunk) => chunk.source === 'NCERT');
+}
+
+/**
+ * Strips non-NCERT (`JD_Lee`) chunks from an Inorganic Chemistry composition
+ * and rejects cleanly if fewer than 2 NCERT chunks remain.
+ */
+export function enforceNcertInorganicComposition(
+  composition: IdeationComposition,
+  failureStage: 'stage2_rag_grounding' | 'stage2_rag_fact_check' = 'stage2_rag_grounding',
+): IdeationComposition {
+  const ncertChunks = filterNcertInorganicChunks(composition.inorganic_chunks);
+  if (ncertChunks.length < 2) {
+    throw new RagFactCheckError(
+      `Inorganic chemistry synthesis requires at least 2 NCERT chunks after excluding non-NCERT sources, got ${ncertChunks.length}`,
+      { failureStage },
+    );
+  }
+  return {
+    ...composition,
+    inorganic_chunks: ncertChunks,
+  };
+}
+
+/**
  * Verifies an already-generated inorganic chemistry draft against the retrieved
- * NCERT / J.D. Lee chunks using the Fact-Check Judge (no Python sandbox).
+ * NCERT chunks using the Fact-Check Judge (no Python sandbox).
  */
 export async function verifyRagDraftFacts(params: {
   composition: IdeationComposition;
@@ -69,7 +100,10 @@ export async function verifyRagDraftFacts(params: {
   providers: Pick<PipelineProviders, 'judge'>;
   costTracker?: QuestionCostTracker;
 }): Promise<RagFactWorkerResult> {
-  const composition = IdeationCompositionSchema.parse(params.composition);
+  const composition = enforceNcertInorganicComposition(
+    IdeationCompositionSchema.parse(params.composition),
+    'stage2_rag_fact_check',
+  );
   const draft = QuestionDraftSchema.parse(params.draft);
 
   if (draft.verification_route !== 'rag') {
@@ -175,41 +209,42 @@ export async function verifyRagDraftFacts(params: {
 
 /**
  * Stage 2 Route C (`ragFactWorker`) for Inorganic Chemistry.
- * Strictly bypasses Python sandboxes, synthesizes questions grounded in the
- * retrieved NCERT / J.D. Lee chunks, and invokes the Fact-Check Judge to reject
- * hallucinated exceptions or ungrounded chemical trends.
+ * Strictly bypasses Python sandboxes, filters retrieved chunks to NCERT-only
+ * sources, synthesizes questions grounded exclusively in NCERT chunks, and invokes
+ * the Fact-Check Judge to reject hallucinated exceptions or out-of-NCERT claims.
  */
 export async function runRagFactWorker(
   input: RagFactWorkerInput,
 ): Promise<RagFactWorkerResult> {
-  const composition = IdeationCompositionSchema.parse(input.composition);
+  const parsedComposition = IdeationCompositionSchema.parse(input.composition);
   if (
-    SUB_BRANCH_TO_ROUTE[composition.sub_branch] !== 'rag' ||
-    composition.verification_route !== 'rag'
+    SUB_BRANCH_TO_ROUTE[parsedComposition.sub_branch] !== 'rag' ||
+    parsedComposition.verification_route !== 'rag'
   ) {
     throw new RagFactCheckError(
-      `ragFactWorker cannot handle sub_branch "${composition.sub_branch}" (route="${composition.verification_route}")`,
+      `ragFactWorker cannot handle sub_branch "${parsedComposition.sub_branch}" (route="${parsedComposition.verification_route}")`,
       { failureStage: 'stage2_route_guard' },
     );
   }
 
-  if (composition.inorganic_chunks.length < 2) {
-    throw new RagFactCheckError(
-      `Inorganic chemistry synthesis requires at least 2 NCERT/JD_Lee chunks, got ${composition.inorganic_chunks.length}`,
-      { failureStage: 'stage2_rag_grounding' },
-    );
-  }
+  const composition = enforceNcertInorganicComposition(
+    parsedComposition,
+    'stage2_rag_grounding',
+  );
 
   // Roll uniform target answer key(s) before RAG synthesis to avoid 'A' bias
   const answerLayout = rollTargetAnswerLayout({
     questionType: composition.question_type,
   });
 
-  // 1. Synthesize directly from retrieved NCERT / J.D. Lee chunks (skips Python sandbox)
+  // 1. Synthesize directly from NCERT chunks (skips Python sandbox)
   const genRes = await input.providers.generator.generateRagQuestion(
     {
       composition,
       ...answerLayout,
+      ...(input.recentPublishedStems && input.recentPublishedStems.length > 0
+        ? { recentPublishedStems: input.recentPublishedStems }
+        : {}),
     },
     {
       questionId: composition.questionId,

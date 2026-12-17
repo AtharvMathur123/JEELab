@@ -131,15 +131,15 @@ export function FlagModal({
       aria-labelledby={titleId}
       onClose={handleClose}
       {...({ closedby: 'any' } as Record<string, string>)}
-      className="m-auto w-[min(92vw,30rem)] rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl"
+      className="m-auto w-[min(92vw,30rem)] rounded-2xl border border-slate-200 bg-white p-0 text-slate-900 shadow-2xl dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
     >
       <div className="p-6">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h1 id={titleId} className="text-lg font-semibold text-slate-900">
+            <h1 id={titleId} className="text-lg font-semibold text-slate-900 dark:text-slate-100">
               Flag question issue
             </h1>
-            <p className="mt-1 text-sm text-slate-600">
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               Reports go directly into the crowd-safety net. Questions with 2 active flags
               auto-quarantine immediately.
             </p>
@@ -148,7 +148,7 @@ export function FlagModal({
             type="button"
             onClick={handleClose}
             aria-label="Close flag dialog"
-            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <svg viewBox="0 0 20 20" fill="currentColor" className="size-5" aria-hidden="true">
               <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
@@ -162,8 +162,8 @@ export function FlagModal({
               role="status"
               className={`rounded-xl border px-4 py-3 text-sm ${
                 submittedResult.auto_quarantined
-                  ? 'border-amber-200 bg-amber-50 text-amber-900'
-                  : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200'
               }`}
             >
               <p className="font-semibold">
@@ -181,7 +181,7 @@ export function FlagModal({
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-slate-800"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-slate-800 dark:bg-indigo-500 dark:hover:bg-indigo-400"
               >
                 Done
               </button>
@@ -190,7 +190,9 @@ export function FlagModal({
         ) : (
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
             <fieldset className="space-y-2">
-              <legend className="text-sm font-medium text-slate-800">Issue category</legend>
+              <legend className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                Issue category
+              </legend>
               <div className="space-y-2">
                 {FLAG_REASONS.map((flagReason) => {
                   const meta = FLAG_REASON_LABELS[flagReason];
@@ -200,8 +202,8 @@ export function FlagModal({
                       key={flagReason}
                       className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 transition ${
                         selected
-                          ? 'border-indigo-600 bg-indigo-50/60'
-                          : 'border-slate-200 hover:border-slate-300'
+                          ? 'border-indigo-600 bg-indigo-50/60 dark:border-indigo-500 dark:bg-indigo-950/50'
+                          : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
                       }`}
                     >
                       <input
@@ -210,11 +212,15 @@ export function FlagModal({
                         value={flagReason}
                         checked={selected}
                         onChange={() => setReason(flagReason)}
-                        className="mt-0.5 size-4 accent-indigo-600"
+                        className="mt-0.5 size-4 accent-indigo-600 dark:accent-indigo-400"
                       />
                       <span className="text-sm">
-                        <span className="block font-medium text-slate-900">{meta.title}</span>
-                        <span className="block text-xs text-slate-600">{meta.hint}</span>
+                        <span className="block font-medium text-slate-900 dark:text-slate-100">
+                          {meta.title}
+                        </span>
+                        <span className="block text-xs text-slate-600 dark:text-slate-400">
+                          {meta.hint}
+                        </span>
                       </span>
                     </label>
                   );
@@ -223,7 +229,10 @@ export function FlagModal({
             </fieldset>
 
             <div>
-              <label htmlFor="flag-details" className="block text-sm font-medium text-slate-700">
+              <label
+                htmlFor="flag-details"
+                className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+              >
                 Details <span className="font-normal text-slate-400">(optional, max 1000 chars)</span>
               </label>
               <textarea
@@ -234,14 +243,14 @@ export function FlagModal({
                 value={details}
                 onChange={(e) => setDetails(e.target.value)}
                 placeholder="Describe the sign error, missing assumption, or diagram discrepancy…"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
               />
             </div>
 
             {errorMessage && (
               <div
                 role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200"
               >
                 {errorMessage}
               </div>
@@ -251,14 +260,14 @@ export function FlagModal({
               <button
                 type="button"
                 onClick={handleClose}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={flagMutation.isPending}
-                className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60"
+                className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-rose-600 dark:hover:bg-rose-500"
               >
                 {flagMutation.isPending ? 'Submitting…' : 'Submit flag'}
               </button>

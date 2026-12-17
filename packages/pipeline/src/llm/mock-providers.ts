@@ -24,6 +24,7 @@ import {
 } from './cost-tracker.js';
 import type {
   BlindSolveInput,
+  DiagramPrimitivesPayload,
   EmbeddingProvider,
   EmbeddingResponse,
   GenerateModelInput,
@@ -35,6 +36,7 @@ import type {
   LlmResponse,
   PipelineProviders,
   QualitySyllabusJudgeInput,
+  RepairDiagramPrimitivesInput,
   RepairDraftInput,
   RepairedDraftPayload,
   SolutionConsistencyInput,
@@ -367,6 +369,10 @@ export interface MockProvidersOverrides {
     input: RepairDraftInput,
     ctx?: LlmCallContext,
   ) => Promise<RepairedDraftPayload> | RepairedDraftPayload;
+  repairDiagramPrimitives?: (
+    input: RepairDiagramPrimitivesInput,
+    ctx?: LlmCallContext,
+  ) => Promise<DiagramPrimitivesPayload> | DiagramPrimitivesPayload;
   solveBlindA?: (
     input: BlindSolveInput,
     ctx?: LlmCallContext,
@@ -519,6 +525,35 @@ export function createMockProviders(
         ctx,
       });
     },
+
+    ...(overrides.repairDiagramPrimitives || !overrides.repairDraft
+      ? {
+          async repairDiagramPrimitives(
+            input: RepairDiagramPrimitivesInput,
+            ctx?: LlmCallContext,
+          ): Promise<LlmResponse<DiagramPrimitivesPayload>> {
+            ctx?.costTracker?.assertCanProceed(ctx.estimatedTokens ?? 0);
+            const data: DiagramPrimitivesPayload = overrides.repairDiagramPrimitives
+              ? await overrides.repairDiagramPrimitives(input, ctx)
+              : {
+                  width: 520,
+                  height: 340,
+                  primitives: [
+                    { type: 'rect', x: 180, y: 180, width: 60, height: 40, label: 'm' },
+                    { type: 'text', x: 210, y: 155, text: 'g = 10 m/s²' },
+                  ],
+                };
+            return recordMockCall({
+              model: generatorModel,
+              role: 'repair',
+              stage: `stage4_repair_diagram_attempt_${input.attempt}`,
+              usage: defaultUsage,
+              data,
+              ctx,
+            });
+          },
+        }
+      : {}),
   };
 
   function makeMockSolver(
@@ -654,7 +689,7 @@ export function createMockProviders(
             passed: input.composition.inorganic_chunks.length >= 2,
             grounded_chunk_ids: input.composition.inorganic_chunks.map((c) => c.id),
             hallucinated_claims: [],
-            rationale: 'Every factual claim traces directly to retrieved NCERT/J.D. Lee chunks.',
+            rationale: 'Every factual claim traces directly to retrieved NCERT chunks.',
           };
       const data = FactCheckJudgeResultSchema.parse(raw);
       return recordMockCall({

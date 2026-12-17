@@ -33,6 +33,7 @@ from validators import (  # noqa: E402
     VALID_QUESTION_TYPES,
     ValidationError,
     expressions_equivalent,
+    filter_recognized_constants_used,
     inspect_script_physical_constants,
     to_sympy_expr,
     validate_sympy_verification,
@@ -116,12 +117,17 @@ def _validate_input_payload(payload: Any) -> dict[str, Any]:
     if sub_branch is not None and not isinstance(sub_branch, str):
         raise ValidationError("'sub_branch' must be a string when provided")
 
+    chapter = payload.get("chapter")
+    if chapter is not None and not isinstance(chapter, str):
+        raise ValidationError("'chapter' must be a string when provided")
+
     timeout_seconds = _resolve_timeout(payload.get("timeout_seconds"))
 
     return {
         "script": script,
         "question_type": question_type,
         "sub_branch": sub_branch,
+        "chapter": chapter,
         "declared_constants": dict(declared_constants) if declared_constants is not None else {},
         "numerical_tolerance": payload.get("numerical_tolerance"),
         "options": payload.get("options"),
@@ -180,6 +186,8 @@ def _verify_matching_options_if_both(
     stdin_options: Any,
     script_options: Any,
     symbols_map: dict[str, sp.Basic],
+    *,
+    question_type: str | None = None,
 ) -> Any:
     """If both stdin and script supply options, ensure they are equivalent and return normalized."""
     if script_options is None:
@@ -189,8 +197,8 @@ def _verify_matching_options_if_both(
 
     from validators import _normalize_options  # local helper shared inside sandbox
 
-    norm_stdin = _normalize_options(stdin_options, symbols_map)
-    norm_script = _normalize_options(script_options, symbols_map)
+    norm_stdin = _normalize_options(stdin_options, symbols_map, question_type=question_type)
+    norm_script = _normalize_options(script_options, symbols_map, question_type=question_type)
     if set(norm_stdin.keys()) != set(norm_script.keys()):
         raise ValidationError(
             f"Option keys mismatch between stdin {sorted(norm_stdin)} and script {sorted(norm_script)}"
@@ -240,7 +248,10 @@ def _execute_in_child(payload: dict[str, Any]) -> dict[str, Any]:
             else payload.get("correct_answer")
         )
         effective_options = _verify_matching_options_if_both(
-            payload.get("options"), artifacts["options"], symbols_map
+            payload.get("options"),
+            artifacts["options"],
+            symbols_map,
+            question_type=question_type,
         )
 
         # Require explicit answer when question_type is declared so broken scripts never pass silently.
@@ -270,6 +281,17 @@ def _execute_in_child(payload: dict[str, Any]) -> dict[str, Any]:
             script_globals,
             question_type=question_type,
             sub_branch=payload.get("sub_branch"),
+            chapter=payload.get("chapter"),
+            declared_constants=payload.get("declared_constants"),
+        )
+
+        constants_used_filtered = filter_recognized_constants_used(
+            artifacts["constants_used"],
+            declared_constants=payload.get("declared_constants"),
+            chapter=payload.get("chapter"),
+            script=payload["script"],
+            symbols_map=symbols_map,
+            namespace=script_globals,
         )
 
         validation_out: dict[str, Any] | None = None
@@ -280,7 +302,7 @@ def _execute_in_child(payload: dict[str, Any]) -> dict[str, Any]:
                 correct_answer_expr=artifacts["correct_answer_expr"],
                 options=effective_options,
                 declared_constants=payload.get("declared_constants"),
-                constants_used=artifacts["constants_used"],
+                constants_used=constants_used_filtered,
                 inferred_constants=inferred_constants,
                 numerical_tolerance=payload.get("numerical_tolerance"),
                 script_tolerance=artifacts["numerical_tolerance"],
@@ -288,6 +310,8 @@ def _execute_in_child(payload: dict[str, Any]) -> dict[str, Any]:
                 expected_sanity_checks=payload.get("expected_sanity_checks"),
                 symbols_map=symbols_map,
                 namespace=script_globals,
+                chapter=payload.get("chapter"),
+                script=payload["script"],
             )
 
         rendered_svg: str | None = None

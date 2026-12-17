@@ -4,11 +4,16 @@ import type {
   CreateFlagRequest,
   CreateFlagResponse,
   LoginRequest,
+  MockTestAttemptDetailResponse,
   QuestionListQuery,
   QuestionSolutionResponse,
+  SaveMockTestResponseRequest,
+  SaveMockTestResponseResult,
   SignupRequest,
+  StartMockTestResponse,
   SubmitAnswerRequest,
   SubmitAnswerResponse,
+  SubmitMockTestResponse,
 } from '@jeelab/shared';
 import {
   keepPreviousData,
@@ -20,15 +25,20 @@ import {
   flagQuestion,
   getHealth,
   getLeaderboard,
+  getMockTestAttempt,
   getMyStats,
   getOptionalMe,
   getQuestionById,
   getQuestionSolution,
+  listMockTests,
   listQuestions,
   login,
   logout,
+  saveMockTestResponse,
   signup,
+  startMockTest,
   submitAnswer,
+  submitMockTestAttempt,
 } from './api';
 
 export const queryKeys = {
@@ -45,6 +55,11 @@ export const queryKeys = {
   stats: {
     me: ['stats', 'me'] as const,
     leaderboard: (limit: number) => ['stats', 'leaderboard', limit] as const,
+  },
+  tests: {
+    list: ['tests', 'list'] as const,
+    attempt: (testId: string, attemptId: string) =>
+      ['tests', 'attempt', testId, attemptId] as const,
   },
 };
 
@@ -185,5 +200,85 @@ export function useSubmitAnswer(questionId: string) {
 export function useFlagQuestion(questionId: string) {
   return useMutation<CreateFlagResponse, Error, CreateFlagRequest>({
     mutationFn: (payload) => flagQuestion(questionId, payload),
+  });
+}
+
+export function useMockTests() {
+  return useQuery({
+    queryKey: queryKeys.tests.list,
+    queryFn: ({ signal }) => listMockTests(signal),
+    staleTime: 15_000,
+  });
+}
+
+export function useStartMockTest() {
+  const queryClient = useQueryClient();
+  return useMutation<StartMockTestResponse, Error, string>({
+    mutationFn: (testId) => startMockTest(testId),
+    onSuccess: (data, testId) => {
+      queryClient.setQueryData(
+        queryKeys.tests.attempt(testId, data.attempt.id),
+        data,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tests.list });
+    },
+  });
+}
+
+export function useMockTestAttempt(
+  testId: string | undefined,
+  attemptId: string | undefined,
+  initialData?: MockTestAttemptDetailResponse,
+) {
+  return useQuery<MockTestAttemptDetailResponse>({
+    queryKey: queryKeys.tests.attempt(testId ?? '', attemptId ?? ''),
+    queryFn: ({ signal }) => getMockTestAttempt(testId!, attemptId!, signal),
+    enabled: Boolean(testId && attemptId),
+    initialData,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useSaveMockTestResponse(testId: string, attemptId: string) {
+  const queryClient = useQueryClient();
+  return useMutation<SaveMockTestResponseResult, Error, SaveMockTestResponseRequest>({
+    mutationFn: (payload) => saveMockTestResponse(testId, attemptId, payload),
+    onSuccess: (saved) => {
+      queryClient.setQueryData<MockTestAttemptDetailResponse>(
+        queryKeys.tests.attempt(testId, attemptId),
+        (prev) => {
+          if (!prev || prev.attempt.status !== 'in_progress') {
+            return prev;
+          }
+          return {
+            ...prev,
+            attempt: {
+              ...prev.attempt,
+              remaining_seconds: saved.remaining_seconds,
+              responses: saved.responses,
+              marked_for_review: saved.marked_for_review,
+              visited: saved.visited,
+            },
+          };
+        },
+      );
+    },
+  });
+}
+
+export function useSubmitMockTestAttempt(testId: string, attemptId: string) {
+  const queryClient = useQueryClient();
+  return useMutation<SubmitMockTestResponse, Error, void>({
+    mutationFn: () => submitMockTestAttempt(testId, attemptId),
+    onSuccess: (submitted) => {
+      queryClient.setQueryData(
+        queryKeys.tests.attempt(testId, attemptId),
+        submitted,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tests.list });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+      void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
+    },
   });
 }

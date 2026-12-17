@@ -46,6 +46,7 @@ MAX_REACTION_PRODUCTS = 256
 MAX_CAPTURED_OUTPUT_CHARS = 32_768
 DEFAULT_MOL_SVG_WIDTH = 420
 DEFAULT_MOL_SVG_HEIGHT = 280
+LABEL_STRIP_HEIGHT = 34
 DEFAULT_RXN_SVG_WIDTH = 720
 DEFAULT_RXN_SVG_HEIGHT = 260
 MAX_SVG_DIMENSION = 4096
@@ -654,6 +655,51 @@ def _configure_draw_options(drawer: rdMolDraw2D.MolDraw2DSVG, *, include_cip_lab
     opts.padding = 0.06
 
 
+def _append_svg_caption(
+    raw_svg: str,
+    width: int,
+    mol_height: int,
+    total_height: int,
+    caption: str,
+) -> str:
+    """Extend `raw_svg` vertically to `total_height` and draw a centered `<text>` caption."""
+    try:
+        root = ET.fromstring(raw_svg)
+    except ET.ParseError as exc:
+        raise SvgRenderError(f"MolDraw2DSVG produced invalid XML: {exc}") from exc
+
+    root.set("width", f"{width}px")
+    root.set("height", f"{total_height}px")
+    root.set("viewBox", f"0 0 {width} {total_height}")
+
+    ET.SubElement(
+        root,
+        f"{{{SVG_NS}}}rect",
+        {
+            "x": "0.0",
+            "y": f"{mol_height:.1f}",
+            "width": f"{width:.1f}",
+            "height": f"{total_height - mol_height:.1f}",
+            "style": "opacity:1.0;fill:#FFFFFF;stroke:none",
+        },
+    )
+    text_el = ET.SubElement(
+        root,
+        f"{{{SVG_NS}}}text",
+        {
+            "x": f"{width / 2:.1f}",
+            "y": f"{mol_height + 23:.1f}",
+            "text-anchor": "middle",
+            "font-family": "sans-serif",
+            "font-size": "16",
+            "font-weight": "600",
+            "fill": "#111111",
+        },
+    )
+    text_el.text = caption
+    return ET.tostring(root, encoding="unicode")
+
+
 def render_molecule_svg(
     smiles: str,
     *,
@@ -673,6 +719,7 @@ def render_molecule_svg(
     if EXTERNAL_URL_RE.search(legend):
         raise SvgRenderError("External URL references are forbidden in SVG legend")
 
+    clean_legend = legend.strip()
     mol = validate_and_sanitize_smiles(smiles, label="render_smiles", compute_2d=True)
     if include_cip_labels:
         assign_cip_stereocenters(
@@ -694,11 +741,20 @@ def render_molecule_svg(
                 )
             hl_list.append(idx)
 
-    drawer = rdMolDraw2D.MolDraw2DSVG(w, h)
+    use_caption_strip = bool(clean_legend) and h > LABEL_STRIP_HEIGHT + 40
+    mol_h = h - LABEL_STRIP_HEIGHT if use_caption_strip else h
+    drawer = rdMolDraw2D.MolDraw2DSVG(w, mol_h)
     _configure_draw_options(drawer, include_cip_labels=include_cip_labels)
-    drawer.DrawMolecule(prepared, legend=legend, highlightAtoms=hl_list)
+    drawer.DrawMolecule(
+        prepared,
+        legend="" if use_caption_strip else clean_legend,
+        highlightAtoms=hl_list,
+    )
     drawer.FinishDrawing()
-    return _clean_and_validate_rdkit_svg(drawer.GetDrawingText(), w, h)
+    raw_svg = drawer.GetDrawingText()
+    if use_caption_strip:
+        raw_svg = _append_svg_caption(raw_svg, w, mol_h, h, clean_legend)
+    return _clean_and_validate_rdkit_svg(raw_svg, w, h)
 
 
 def render_molecules_grid_svg(
@@ -734,24 +790,58 @@ def render_molecules_grid_svg(
     total_w = cols * pw
     total_h = rows * ph
 
-    prepared_mols: list[Chem.Mol] = []
-    legends: list[str] = []
+    grid_root = ET.Element(
+        f"{{{SVG_NS}}}svg",
+        {
+            "version": "1.1",
+            "width": f"{total_w}px",
+            "height": f"{total_h}px",
+            "viewBox": f"0 0 {total_w} {total_h}",
+        },
+    )
+    ET.SubElement(
+        grid_root,
+        f"{{{SVG_NS}}}rect",
+        {
+            "x": "0.0",
+            "y": "0.0",
+            "width": f"{total_w:.1f}",
+            "height": f"{total_h:.1f}",
+            "style": "opacity:1.0;fill:#FFFFFF;stroke:none",
+        },
+    )
+
     for idx, (smi, legend) in enumerate(targets):
         if not isinstance(legend, str):
             raise SvgRenderError(f"legend must be a string, got {type(legend).__name__}")
         if EXTERNAL_URL_RE.search(legend):
             raise SvgRenderError("External URL references are forbidden in SVG legend")
-        mol = validate_and_sanitize_smiles(smi, label=f"stem_smiles[{idx}]", compute_2d=True)
-        if include_cip_labels:
-            assign_cip_stereocenters(mol, max_recursive_iterations=cap, strict=strict_cip)
-        prepared_mols.append(rdMolDraw2D.PrepareMolForDrawing(mol, kekulize=kekulize))
-        legends.append(legend)
+        tile_svg = render_molecule_svg(
+            smi,
+            width=pw,
+            height=ph,
+            legend=legend,
+            include_cip_labels=include_cip_labels,
+            kekulize=kekulize,
+            max_recursive_iterations=cap,
+            strict_cip=strict_cip,
+        )
+        tile_root = ET.fromstring(tile_svg)
+        col = idx % cols
+        row = idx // cols
+        group = ET.SubElement(
+            grid_root,
+            f"{{{SVG_NS}}}g",
+            {"transform": f"translate({col * pw}, {row * ph})"},
+        )
+        for child in list(tile_root):
+            group.append(child)
 
-    drawer = rdMolDraw2D.MolDraw2DSVG(total_w, total_h, pw, ph)
-    _configure_draw_options(drawer, include_cip_labels=include_cip_labels)
-    drawer.DrawMolecules(prepared_mols, legends=legends)
-    drawer.FinishDrawing()
-    return _clean_and_validate_rdkit_svg(drawer.GetDrawingText(), total_w, total_h)
+    return _clean_and_validate_rdkit_svg(
+        ET.tostring(grid_root, encoding="unicode"),
+        total_w,
+        total_h,
+    )
 
 
 def render_reaction_svg(
@@ -1065,11 +1155,13 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             stem_targets.append((smi, ""))
         response["stem_molecules"] = stem_summaries
 
+    label_by_canonical: dict[str, str] = {}
+
     if payload.get("molecules") is not None:
         raw_mols = payload["molecules"]
         if isinstance(raw_mols, Mapping):
             analyzed_map: dict[str, dict[str, Any]] = {}
-            svg_targets_map: dict[str, str] = {}
+            svg_targets_map: dict[str, tuple[str, str]] = {}
             for k, entry in raw_mols.items():
                 key_str = str(k)
                 summary, smi, role, mol_label = _analyze_molecule_entry(
@@ -1079,28 +1171,35 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
                     strict_cip=strict_cip,
                 )
                 analyzed_map[key_str] = summary
+                clean_label = mol_label.strip() if mol_label else ""
+                if clean_label:
+                    label_by_canonical.setdefault(summary["canonical_smiles"], clean_label)
                 if role is not None:
                     has_role_annotated_molecules = True
                     if role == "reactant":
-                        role_reactant_targets.append((smi, mol_label or ""))
-                        svg_targets_map[key_str] = smi
+                        role_reactant_targets.append((smi, clean_label))
+                        svg_targets_map[key_str] = (
+                            smi,
+                            clean_label or f"Compound {len(svg_targets_map) + 1}",
+                        )
                     else:
                         forbidden_product_canonicals.add(summary["canonical_smiles"])
                 elif not stem_only_svg and not has_explicit_stem_smiles:
-                    svg_targets_map[key_str] = smi
+                    svg_targets_map[key_str] = (smi, clean_label)
             response["molecules"] = analyzed_map
             if render_flag and svg_targets_map and (not stem_only_svg or has_role_annotated_molecules):
                 response["molecule_svgs"] = {
                     k: render_molecule_svg(
                         smi,
+                        legend=mol_caption,
                         max_recursive_iterations=cap,
                         strict_cip=strict_cip,
                     )
-                    for k, smi in svg_targets_map.items()
+                    for k, (smi, mol_caption) in svg_targets_map.items()
                 }
         elif isinstance(raw_mols, Sequence) and not isinstance(raw_mols, (str, bytes)):
             analyzed_list: list[dict[str, Any]] = []
-            svg_targets_list: list[str] = []
+            svg_targets_list: list[tuple[str, str]] = []
             for idx, entry in enumerate(raw_mols):
                 summary, smi, role, mol_label = _analyze_molecule_entry(
                     entry,
@@ -1109,24 +1208,30 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
                     strict_cip=strict_cip,
                 )
                 analyzed_list.append(summary)
+                clean_label = mol_label.strip() if mol_label else ""
+                if clean_label:
+                    label_by_canonical.setdefault(summary["canonical_smiles"], clean_label)
                 if role is not None:
                     has_role_annotated_molecules = True
                     if role == "reactant":
-                        role_reactant_targets.append((smi, mol_label or ""))
-                        svg_targets_list.append(smi)
+                        role_reactant_targets.append((smi, clean_label))
+                        svg_targets_list.append(
+                            (smi, clean_label or f"Compound {len(svg_targets_list) + 1}")
+                        )
                     else:
                         forbidden_product_canonicals.add(summary["canonical_smiles"])
                 elif not stem_only_svg and not has_explicit_stem_smiles:
-                    svg_targets_list.append(smi)
+                    svg_targets_list.append((smi, clean_label))
             response["molecules"] = analyzed_list
             if render_flag and svg_targets_list and (not stem_only_svg or has_role_annotated_molecules):
                 response["molecule_svgs"] = [
                     render_molecule_svg(
                         smi,
+                        legend=mol_caption,
                         max_recursive_iterations=cap,
                         strict_cip=strict_cip,
                     )
-                    for smi in svg_targets_list
+                    for smi, mol_caption in svg_targets_list
                 ]
         else:
             raise InputError("'molecules' must be a list or mapping of SMILES strings or molecule objects")
@@ -1264,8 +1369,22 @@ def _execute_declarative_job(payload: dict[str, Any]) -> dict[str, Any]:
             strict_cip=strict_cip,
         )
         if safe_targets:
+            labeled_targets: list[tuple[str, str]] = []
+            for idx, (smi, explicit_label) in enumerate(safe_targets):
+                resolved_label = explicit_label.strip() if isinstance(explicit_label, str) else ""
+                if not resolved_label and label_by_canonical:
+                    stem_summary = analyze_smiles(
+                        smi,
+                        label=f"stem_caption[{idx}]",
+                        max_recursive_iterations=cap,
+                        strict_cip=strict_cip,
+                    )
+                    resolved_label = label_by_canonical.get(stem_summary["canonical_smiles"], "")
+                if not resolved_label:
+                    resolved_label = f"Compound {idx + 1}"
+                labeled_targets.append((smi, resolved_label))
             response["diagram_svg"] = render_molecules_grid_svg(
-                safe_targets,
+                labeled_targets,
                 max_recursive_iterations=cap,
                 strict_cip=strict_cip,
             )

@@ -276,9 +276,22 @@ describe('Phase 5 Practice Arena & Review Placeholder', () => {
     });
 
     const optionA = await screen.findByRole('radio', { name: /\(A\)/i });
-    fireEvent.click(optionA);
-
+    const clearBtn = screen.getByRole('button', { name: 'Clear selection' });
     const submitBtn = screen.getByRole('button', { name: 'Submit Answer' });
+    expect(clearBtn).toBeDisabled();
+    expect(submitBtn).toBeDisabled();
+
+    fireEvent.click(optionA);
+    expect(optionA).toBeChecked();
+    expect(clearBtn).toBeEnabled();
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.click(clearBtn);
+    expect(optionA).not.toBeChecked();
+    expect(clearBtn).toBeDisabled();
+    expect(submitBtn).toBeDisabled();
+
+    fireEvent.click(optionA);
     fireEvent.click(submitBtn);
 
     await waitFor(() => {

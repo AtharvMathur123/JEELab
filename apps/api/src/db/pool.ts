@@ -13,12 +13,20 @@ export interface DatabaseHealth {
   latencyMs: number;
 }
 
-const VALID_PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const VALID_PG_ROLE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
+
+function quotePgRoleIdentifier(role: string): string {
+  if (!VALID_PG_ROLE_IDENTIFIER.test(role)) {
+    throw new Error(`Invalid BFF_DB_ROLE identifier: "${role}"`);
+  }
+  return `"${role}"`;
+}
 
 /**
  * Resolves the Postgres role assumed by BFF pool connections.
- * When connecting locally as `postgres`, defaults to least-privilege `jeelab_bff`
- * so Phase 1 RLS policies enforce Rule 7 defense-in-depth at the database layer.
+ * When connecting as `postgres` or Supabase pooler `postgres.<project-ref>`,
+ * defaults to least-privilege `jeelab_bff` so Phase 1 RLS policies enforce
+ * Rule 7 defense-in-depth at the database layer.
  */
 export function resolveBffPostgresRole(
   databaseUrl: string,
@@ -29,7 +37,7 @@ export function resolveBffPostgresRole(
     if (trimmed === '' || trimmed.toLowerCase() === 'none') {
       return null;
     }
-    if (!VALID_PG_IDENTIFIER.test(trimmed)) {
+    if (!VALID_PG_ROLE_IDENTIFIER.test(trimmed)) {
       throw new Error(`Invalid BFF_DB_ROLE identifier: "${trimmed}"`);
     }
     return trimmed;
@@ -37,7 +45,7 @@ export function resolveBffPostgresRole(
 
   try {
     const parsedUrl = new URL(databaseUrl);
-    if (parsedUrl.username === '' || parsedUrl.username === 'postgres') {
+    if (parsedUrl.username === '' || /^postgres(\.|$)/i.test(parsedUrl.username)) {
       return 'jeelab_bff';
     }
     return null;
@@ -72,6 +80,24 @@ export function createDbPool(
   pool.on('error', () => {
     // Prevent unhandled 'error' events on idle pool clients; queries surface failures directly.
   });
+
+  if (bffRole) {
+    const quotedRole = quotePgRoleIdentifier(bffRole);
+    pool.on('connect', (client) => {
+      // Supavisor (even on port 5432 Session Mode) ignores startup `options: "-c role=..."`.
+      // Queue `SET ROLE` synchronously on connect so it runs ahead of any caller query on the client.
+      void client.query(`SET ROLE ${quotedRole}`).catch(() => {
+        const closable = client as unknown as {
+          end?: (cb?: () => void) => void;
+        };
+        try {
+          closable.end?.(() => {});
+        } catch {
+          // Ignore teardown errors during shutdown.
+        }
+      });
+    });
+  }
 
   return pool;
 }

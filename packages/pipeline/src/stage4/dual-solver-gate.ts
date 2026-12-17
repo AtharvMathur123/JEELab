@@ -16,7 +16,7 @@ import {
   type SandboxExecutionOptions,
   type SympySandboxExecutionResult,
 } from '@jeelab/sandbox-orchestrator';
-import type { QuestionCostTracker } from '../llm/cost-tracker.js';
+import { type QuestionCostTracker } from '../llm/cost-tracker.js';
 import {
   createGeminiProviders,
   type CreateGeminiProvidersOptions,
@@ -556,6 +556,37 @@ async function runTiebreakAmbiguityCheck(params: {
  * - Routes unanimous match -> pass, Solver A + Stage 2 match -> Rank-Decider pass
  *   after ambiguity check, and dual disagreement or underspecification -> repair loop.
  */
+function isRetryableSolverJsonFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const msg =
+    error instanceof Error
+      ? error.message
+      : String((error as { message?: unknown }).message ?? '');
+  return (
+    error instanceof SyntaxError ||
+    /finishReason=MAX_TOKENS|\btruncated\b|Empty(?: or spurious functionCall)? response|returned invalid JSON/i.test(
+      msg,
+    )
+  );
+}
+
+async function callSolverWithSingleJsonRetry<T>(
+  fn: () => Promise<T>,
+  costTracker?: QuestionCostTracker,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isRetryableSolverJsonFailure(err)) {
+      throw err;
+    }
+    costTracker?.assertCanProceed();
+    return fn();
+  }
+}
+
 export async function runDualSolverGate(
   input: DualSolverGateInput,
 ): Promise<DualSolverGateOutput> {
@@ -582,12 +613,28 @@ export async function runDualSolverGate(
 
   const blindInput = buildBlindSolveInput(input.questionId, input.draft);
 
-  const solverARes = await providers.solverA.solveBlind(blindInput, {
-    questionId: input.questionId,
-    batchId: input.draft.batch_id ?? undefined,
-    stage: 'stage4_solver_a',
-    costTracker: input.costTracker,
-  });
+  const [solverARes, solverBRes] = await Promise.all([
+    callSolverWithSingleJsonRetry(
+      () =>
+        providers.solverA.solveBlind(blindInput, {
+          questionId: input.questionId,
+          batchId: input.draft.batch_id ?? undefined,
+          stage: 'stage4_solver_a',
+          costTracker: input.costTracker,
+        }),
+      input.costTracker,
+    ),
+    callSolverWithSingleJsonRetry(
+      () =>
+        providers.solverB.solveBlind(blindInput, {
+          questionId: input.questionId,
+          batchId: input.draft.batch_id ?? undefined,
+          stage: 'stage4_solver_b',
+          costTracker: input.costTracker,
+        }),
+      input.costTracker,
+    ),
+  ]);
 
   const validatedA = validateAntiWrongPhysicsPayload(
     solverARes.data,
@@ -595,13 +642,6 @@ export async function runDualSolverGate(
     input.draft.sub_branch,
     { requireBoundaryAndConservation: input.requireBoundaryAndConservation },
   );
-
-  const solverBRes = await providers.solverB.solveBlind(blindInput, {
-    questionId: input.questionId,
-    batchId: input.draft.batch_id ?? undefined,
-    stage: 'stage4_solver_b',
-    costTracker: input.costTracker,
-  });
 
   const validatedB = validateAntiWrongPhysicsPayload(
     solverBRes.data,
@@ -613,23 +653,25 @@ export async function runDualSolverGate(
   const shouldRunRepl = input.executePythonRepl ?? true;
   const executeSympy = input.runSympySandbox ?? runSympySandbox;
 
-  const replA = shouldRunRepl
-    ? await runSolverInPythonRepl({
-        payload: validatedA,
-        draft: input.draft,
-        executeSympy,
-        sandboxOptions: input.sandboxOptions,
-      })
-    : { payload: validatedA, sandboxPassed: null };
-
-  const replB = shouldRunRepl
-    ? await runSolverInPythonRepl({
-        payload: validatedB,
-        draft: input.draft,
-        executeSympy,
-        sandboxOptions: input.sandboxOptions,
-      })
-    : { payload: validatedB, sandboxPassed: null };
+  const [replA, replB] = shouldRunRepl
+    ? await Promise.all([
+        runSolverInPythonRepl({
+          payload: validatedA,
+          draft: input.draft,
+          executeSympy,
+          sandboxOptions: input.sandboxOptions,
+        }),
+        runSolverInPythonRepl({
+          payload: validatedB,
+          draft: input.draft,
+          executeSympy,
+          sandboxOptions: input.sandboxOptions,
+        }),
+      ])
+    : [
+        { payload: validatedA, sandboxPassed: null },
+        { payload: validatedB, sandboxPassed: null },
+      ];
 
   const solverAOutput = replA.payload;
   const solverBOutput = replB.payload;
@@ -763,11 +805,11 @@ export async function runDualSolverGate(
       is_rank_decider: parsedGateResult.is_rank_decider,
       ambiguity_check_passed: parsedGateResult.ambiguity_check_passed,
       route_to_repair: parsedGateResult.route_to_repair,
-      solver_a_sandbox_passed: replA.sandboxPassed,
-      solver_b_sandbox_passed: replB.sandboxPassed,
-      discrepancy_summary: parsedGateResult.discrepancy_summary ?? null,
-    },
-  });
+        solver_a_sandbox_passed: replA.sandboxPassed,
+        solver_b_sandbox_passed: replB.sandboxPassed,
+        discrepancy_summary: parsedGateResult.discrepancy_summary ?? null,
+      },
+    });
 
   if (input.gateLogWriter) {
     await input.gateLogWriter.writeGateLog(gateLog);

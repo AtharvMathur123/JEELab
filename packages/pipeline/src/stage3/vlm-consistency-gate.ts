@@ -7,15 +7,29 @@ import {
   type VlmConsistencyVerdict,
 } from '@jeelab/shared';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
-import type { LlmResponseMetadata, PipelineProviders } from '../llm/provider.js';
+import type {
+  GeneratorLlmProvider,
+  LlmResponseMetadata,
+  PipelineProviders,
+  VerificationModelSpec,
+} from '../llm/provider.js';
 import type { SqlQueryable } from '../stage1/atomic-concept-sampler.js';
 import {
   DiagramSynthesisError,
   assertCleanStandaloneSvg,
+  requiresQuestionDiagram,
   synthesizeDiagram,
   type SynthesizeDiagramInput,
   type SynthesizeDiagramResult,
 } from './diagram-synthesizer.js';
+
+export const VLM_CRITIQUE_FAIL_CRITERIA = [
+  'IMMEDIATE FAIL CRITERIA (set "passed": false and list the exact defect in "critique" and "issues"):',
+  '(a) Angle arc inversion / exterior placement: fail immediately if ANY angle arc is drawn outside the wedge/prism or below the ground line (set "angles_and_geometry_match": false).',
+  '(b) Jagged trajectory approximation: fail immediately if a parabolic/projectile trajectory is rendered as jagged straight line segments instead of a smooth parabola (set "angles_and_geometry_match": false).',
+  '(c) Label rendering & overlap: fail immediately if ANY text label contains raw underscores ("_") or LaTeX syntax, or overlaps lines, arrows, dots, or geometry (set "labels_match": false and/or "has_visual_overlap": true).',
+  '(d) Canvas clipping or title overlap: fail immediately if ANY label, tick, or title is clipped/cut off at the canvas border OR overlaps diagram geometry such as lenses or solenoids (set "has_visual_overlap": true).',
+].join('\n');
 
 export interface ValidationGateLogWriter {
   writeGateLog(log: ValidationGateLog): Promise<void>;
@@ -69,11 +83,17 @@ export function createInMemoryGateLogWriter(): ValidationGateLogWriter & {
 export class VlmConsistencyGateError extends Error {
   readonly retryable = false as const;
   readonly gateResult: VlmGateResult;
+  readonly diagramPrimitives?: Record<string, unknown> | null;
 
-  constructor(message: string, gateResult: VlmGateResult) {
+  constructor(
+    message: string,
+    gateResult: VlmGateResult,
+    diagramPrimitives?: Record<string, unknown> | null,
+  ) {
     super(message);
     this.name = 'VlmConsistencyGateError';
     this.gateResult = gateResult;
+    this.diagramPrimitives = diagramPrimitives ?? null;
   }
 }
 
@@ -285,11 +305,15 @@ export async function runVlmConsistencyGate(
   };
 }
 
-export function assertVlmGatePassed(result: VlmGateResult): void {
+export function assertVlmGatePassed(
+  result: VlmGateResult,
+  diagramPrimitives?: Record<string, unknown> | null,
+): void {
   if (!result.passed) {
     throw new VlmConsistencyGateError(
       `VLM consistency gate failed: ${result.critique ?? 'diagram mismatch detected'}`,
       result,
+      diagramPrimitives,
     );
   }
 }
@@ -297,9 +321,14 @@ export function assertVlmGatePassed(result: VlmGateResult): void {
 export interface Stage3RunInput {
   questionId: string;
   draft: QuestionDraft;
-  providers: Pick<PipelineProviders, 'vlm'>;
+  providers: Pick<PipelineProviders, 'vlm'> & {
+    generator?: Pick<GeneratorLlmProvider, 'synthesizeDiagramPrimitives'>;
+  };
+  requiresDiagram?: boolean;
   diagramPrimitives?: SynthesizeDiagramInput['diagramPrimitives'];
   rdkitSpec?: SynthesizeDiagramInput['rdkitSpec'];
+  modelSpec?: VerificationModelSpec | null;
+  allowFallbackTemplate?: boolean;
   expectedLabels?: string[];
   stereocenters?: Record<string, string>;
   costTracker?: QuestionCostTracker;
@@ -322,12 +351,37 @@ export interface Stage3RunResult {
 export async function executeStage3DiagramAndVlm(
   input: Stage3RunInput,
 ): Promise<Stage3RunResult> {
+  const requiresDiagram =
+    input.requiresDiagram ??
+    requiresQuestionDiagram({
+      questionId: input.questionId,
+      sub_branch: input.draft.sub_branch,
+      chapter: input.draft.chapter,
+      statement: input.draft.statement,
+      modelingNotes: input.modelSpec?.modeling_notes ?? null,
+      atomicConcepts: input.draft.atomic_concepts,
+      apparatusOrObject: input.draft.apparatus_or_object,
+    });
+
   const synthesis = await synthesizeDiagram({
     questionId: input.questionId,
     sub_branch: input.draft.sub_branch,
+    requiresDiagram,
     diagramPrimitives: input.diagramPrimitives,
     rdkitSpec: input.rdkitSpec,
     existingDiagramSource: input.draft.diagram_source ?? null,
+    draft: input.draft,
+    modelSpec: input.modelSpec ?? null,
+    synthesizeDiagramPrimitives: input.providers.generator?.synthesizeDiagramPrimitives
+      ? (synthInput) =>
+          input.providers.generator!.synthesizeDiagramPrimitives!(synthInput, {
+            questionId: input.questionId,
+            batchId: input.draft.batch_id ?? undefined,
+            stage: 'stage3_diagram_synthesis',
+            costTracker: input.costTracker,
+          })
+      : undefined,
+    allowFallbackTemplate: input.allowFallbackTemplate,
     runSympySandbox: input.runSympySandbox,
     runRdkitSandbox: input.runRdkitSandbox,
   });

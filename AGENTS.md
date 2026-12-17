@@ -41,7 +41,7 @@ A single orchestrator routes each job to the appropriate isolated worker pool ba
 
 ### Stage 4: Adversarial Validation & Cost-Bounded Refinement Loop
 Every draft passes through a multi-gate verification suite:
-1. **Assumption-First Dual Solvers + Symbolic Tie-Breaker:** Two independent Google Gemini model configurations (e.g., distinct Gemini model tiers/families such as Pro and Flash with independent solver prompts, authenticated via the single `GEMINI_API_KEY`) solve the question blind, each with access to a Python REPL sandbox.
+1. **Assumption-First Dual Solvers + Symbolic Tie-Breaker:** Two independent models from different providers (e.g., OpenAI and Google Gemini) solve the question blind, each with access to a Python REPL sandbox.
    - **Anti-"Wrong Physics" Rule:** Both solvers must explicitly list all physical assumptions, boundary conditions, and conservation laws used *before* writing code, preventing silent agreement on flawed physical setups.
    - Both solvers agree with Stage 2 output → **Pass**.
    - Solver A + Stage 2 agree while Solver B gets tricked → **Pass (Flagged as High-Difficulty / Rank-Decider)** after an ambiguity check.
@@ -49,7 +49,7 @@ Every draft passes through a multi-gate verification suite:
 2. **Cost-Bounded Verifier-Guided Refinement Loop (Max 3 Iterations):** Exact SymPy/RDKit tracebacks, VLM visual critiques, or solver discrepancies are fed back to the generator to repair sign errors, unstated assumptions, or ambiguous wording.
    - Each question job carries a **hard per-question token/cost budget**; if the budget is exhausted or the draft still fails after 3 cycles, it is immediately halted and routed to `validation_disagreements`.
 3. **Structural Validation:** Enforces balanced LaTeX, valid JSON schema, explicit physical constants, complete options/`numerical_tolerance`, and clean SVG/diagram assets.
-4. **Semantic Duplicate & PYQ Similarity Ceiling:** Vector embeddings (`gemini-embedding-001` via `@google/genai` with `outputDimensionality: 1536`, authenticated via `GEMINI_API_KEY`) are checked against:
+4. **Semantic Duplicate & PYQ Similarity Ceiling:** Vector embeddings (`text-embedding-3-small`) are checked against:
    - Published questions (blocks internal duplicates).
    - `pyq_archive` embeddings: any draft with `cosine_similarity > 0.78` against a real PYQ is auto-rejected.
 5. **JEE Advanced Quality & Syllabus Gate:** An LLM judge scores the question (1–10) on multi-concept depth, distractor quality, and JEE Advanced rigor, and **explicitly rejects any solution requiring out-of-syllabus or undergraduate-only theorems** (e.g., elliptic integrals, PDEs).
@@ -109,7 +109,7 @@ Every draft passes through a multi-gate verification suite:
 
 ## 5. Architecture & Engineering Standards (v2 Guardrails for Agents)
 
-When writing or refactoring code in this repository, **strictly follow these architectural rules** (all LLM, VLM, Judge, and Embedding calls must route exclusively through `@google/genai` using a single `GEMINI_API_KEY`):
+When writing or refactoring code in this repository, **strictly follow these architectural rules**:
 
 1. **No Raw PYQs in Generation Prompts:** Never pass raw PYQ problem statements to the generator LLM. Use only syllabus-locked Atomic Concept Composition and de-skinned blueprints from `pyq_blueprints`, and enforce the `0.78` cosine similarity ceiling against `pyq_archive`.
 2. **No Regex Math Parsing:** Never parse LaTeX with regex or `mathjs`. All mathematical/chemical code verification must run in isolated Python/SymPy or Python/RDKit sandboxes. Unparseable or failing scripts are hard failures, never silent skips.

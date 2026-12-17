@@ -7,6 +7,7 @@ import {
   type QuestionDraft,
   type QuestionStatus,
   type SolverAgreementType,
+  type SubBranch,
   type ValidationDisagreement,
   type ValidationGateLog,
 } from '@jeelab/shared';
@@ -17,6 +18,7 @@ import {
   type SandboxExecutionOptions,
 } from '@jeelab/sandbox-orchestrator';
 import { UnrecoverableError } from 'bullmq';
+import { loadPipelineEnv } from '../config/env.js';
 import {
   enqueueStageJob,
   isTransientError,
@@ -24,35 +26,53 @@ import {
 } from '../config/queues.js';
 import {
   DEFAULT_PER_QUESTION_MAX_COST_USD,
+  DEFAULT_PER_QUESTION_MAX_DURATION_MS,
   DEFAULT_PER_QUESTION_MAX_TOKENS,
   QuestionBudgetExceededError,
   QuestionCostTracker,
+  QuestionDeadlineExceededError,
 } from '../llm/cost-tracker.js';
 import {
+  getParagraphCorrectAnswerMismatch,
   rollTargetAnswerLayout,
   type PipelineProviders,
   type VerificationModelSpec,
 } from '../llm/provider.js';
 import {
+  RECENT_PUBLISHED_STEMS_LIMIT,
+  RECENT_PUBLISHED_STEM_MAX_CHARS,
+  loadChapterPyqWeightsFromDb,
+  normalizePublishedStem,
   sampleIdeationComposition,
+  type ChapterPyqWeight,
   type IdeationDataSource,
   type SqlQueryable,
 } from '../stage1/atomic-concept-sampler.js';
-import { verifyRagDraftFacts } from '../stage2/rag-fact-worker.js';
+import {
+  enforceNcertInorganicComposition,
+  verifyRagDraftFacts,
+} from '../stage2/rag-fact-worker.js';
 import {
   MAX_RDKIT_CIP_RECURSIVE_ITERATIONS,
+  RdkitVerificationError,
   assertRdkitSandboxResultValid,
   buildRdkitSandboxInputFromPayload,
   executeRdkitModelVerificationAndWrapProse,
   extractDesignatedStemSmiles,
   resolveStemOnlyRdkitDiagramSvg,
 } from '../stage2/rdkit-worker.js';
-import { executeSympyModelVerificationAndWrapProse } from '../stage2/sympy-worker.js';
-import type {
-  RdkitDiagramSpec,
-  SympyDiagramPrimitivesSpec,
+import {
+  SympyVerificationError,
+  executeSympyModelVerificationAndWrapProse,
+} from '../stage2/sympy-worker.js';
+import {
+  isNonEmptyDiagramPrimitives,
+  requiresQuestionDiagram,
+  type RdkitDiagramSpec,
+  type SympyDiagramPrimitivesSpec,
 } from '../stage3/diagram-synthesizer.js';
 import {
+  VlmConsistencyGateError,
   assertVlmGatePassed,
   createPostgresGateLogWriter,
   executeStage3DiagramAndVlm,
@@ -66,6 +86,7 @@ import {
   createInMemoryRepairStateStore,
   createPostgresRepairStateStore,
   extractRepairFeedback,
+  isDuplicateSimilarityRejection,
   runRepairLoop,
   type RepairFeedback,
   type RepairStateStore,
@@ -124,6 +145,8 @@ export interface PipelineQuestionStore extends ValidationGateLogWriter {
 
 export interface PipelineJobState {
   composition?: IdeationComposition;
+  recentPublishedStems?: readonly string[];
+  requiresDiagram?: boolean;
   modelSpec?: VerificationModelSpec;
   draft?: QuestionDraft;
   diagramPrimitives?: SympyDiagramPrimitivesSpec | null;
@@ -146,6 +169,7 @@ export interface PipelineJobState {
     syllabusVerified: boolean;
   };
   costSnapshot?: QuestionCostBudget;
+  deadlineMs?: number;
   repairFeedback?: RepairFeedback;
   currentStatus?: QuestionStatus;
   seed?: number;
@@ -155,6 +179,10 @@ export interface PipelineJobHandlersDeps {
   queues: PipelineQueueMap;
   providers: PipelineProviders;
   ideationDataSource: IdeationDataSource;
+  chapterWeightsDb?: SqlQueryable;
+  loadChapterPyqWeights?: (params: {
+    sub_branch: SubBranch;
+  }) => Promise<readonly ChapterPyqWeight[]>;
   similarityDataSource: SimilarityDataSource;
   batchRepository: BatchRepository;
   questionStore: PipelineQuestionStore;
@@ -165,6 +193,7 @@ export interface PipelineJobHandlersDeps {
   sandboxOptions?: SandboxExecutionOptions;
   perQuestionMaxTokens?: number;
   perQuestionMaxCostUsd?: number;
+  perQuestionMaxDurationMs?: number;
   minQualityScore?: number;
   circuitBreakerOptions?: BatchCircuitBreakerOptions;
   onQuestionPublished?: (result: PublishQuestionResult) => void;
@@ -203,8 +232,9 @@ export function createPostgresPipelineQuestionStore(
            subject,
            sub_branch,
            chapter,
+           difficulty,
            status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'draft')
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'medium', 'draft')
          ON CONFLICT (id) DO NOTHING`,
         [
           questionId,
@@ -327,19 +357,81 @@ export function createInMemoryPipelineQuestionStore(): PipelineQuestionStore & {
   };
 }
 
+function sanitizeRecentPublishedStems(
+  rawStems: readonly string[] | undefined,
+): string[] {
+  if (!rawStems || rawStems.length === 0) {
+    return [];
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawStems) {
+    const normalized = normalizePublishedStem(raw, RECENT_PUBLISHED_STEM_MAX_CHARS);
+    if (!normalized) {
+      continue;
+    }
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(normalized);
+    if (unique.length >= RECENT_PUBLISHED_STEMS_LIMIT) {
+      break;
+    }
+  }
+  return unique;
+}
+
+function resolveQuestionDeadlineMs(
+  state: PipelineJobState,
+  deps: PipelineJobHandlersDeps,
+): number | undefined {
+  if (typeof state.deadlineMs === 'number' && Number.isFinite(state.deadlineMs)) {
+    return state.deadlineMs;
+  }
+  const maxDurationMs =
+    deps.perQuestionMaxDurationMs ??
+    loadPipelineEnv().PER_QUESTION_MAX_DURATION_MS ??
+    DEFAULT_PER_QUESTION_MAX_DURATION_MS;
+  return typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0
+    ? Date.now() + maxDurationMs
+    : undefined;
+}
+
+function assertQuestionWithinDeadline(params: {
+  questionId: string;
+  stage: string;
+  deadlineMs?: number;
+}): void {
+  if (params.deadlineMs !== undefined && Date.now() >= params.deadlineMs) {
+    throw new QuestionDeadlineExceededError({
+      deadlineMs: params.deadlineMs,
+      questionId: params.questionId,
+      stage: params.stage,
+    });
+  }
+}
+
 function hydrateCostTracker(
   questionId: string,
   state: PipelineJobState,
   deps: PipelineJobHandlersDeps,
+  deadlineMs?: number,
 ): QuestionCostTracker {
-  if (state.costSnapshot) {
-    return QuestionCostTracker.fromSnapshot(state.costSnapshot);
+  const effectiveDeadlineMs = deadlineMs ?? resolveQuestionDeadlineMs(state, deps);
+  const tracker = state.costSnapshot
+    ? QuestionCostTracker.fromSnapshot(state.costSnapshot, effectiveDeadlineMs)
+    : new QuestionCostTracker({
+        questionId,
+        maxTokens: deps.perQuestionMaxTokens ?? DEFAULT_PER_QUESTION_MAX_TOKENS,
+        maxCostUsd: deps.perQuestionMaxCostUsd ?? DEFAULT_PER_QUESTION_MAX_COST_USD,
+        deadlineMs: effectiveDeadlineMs,
+      });
+  if (state.dualSolverResult || hasPassedGateLog(state.gateLogs, 'dual_solver')) {
+    tracker.enableDeadlineBypass();
   }
-  return new QuestionCostTracker({
-    questionId,
-    maxTokens: deps.perQuestionMaxTokens ?? DEFAULT_PER_QUESTION_MAX_TOKENS,
-    maxCostUsd: deps.perQuestionMaxCostUsd ?? DEFAULT_PER_QUESTION_MAX_COST_USD,
-  });
+  return tracker;
 }
 
 function buildFallbackDraftForStage2Failure(
@@ -370,6 +462,7 @@ function buildFallbackDraftForStage2Failure(
     subject: composition.subject,
     sub_branch: composition.sub_branch,
     chapter: composition.chapter,
+    difficulty: 'medium' as const,
   };
 
   if (composition.question_type === 'numerical') {
@@ -410,10 +503,9 @@ function deriveDiagramSpecsFromModel(
     state.diagramPrimitives ?? null;
   if (
     !diagramPrimitives &&
-    modelSpec?.diagram_primitives &&
-    Array.isArray((modelSpec.diagram_primitives as Record<string, unknown>).primitives)
+    isNonEmptyDiagramPrimitives(modelSpec?.diagram_primitives)
   ) {
-    diagramPrimitives = modelSpec.diagram_primitives as unknown as SympyDiagramPrimitivesSpec;
+    diagramPrimitives = modelSpec!.diagram_primitives as SympyDiagramPrimitivesSpec;
   }
 
   let rdkitSpec: RdkitDiagramSpec | null = state.rdkitSpec ?? null;
@@ -455,34 +547,60 @@ function mergeGateLogs(
 async function runStage3ChecksForDraft(params: {
   questionId: string;
   draft: QuestionDraft;
+  requiresDiagram?: boolean;
   diagramPrimitives?: SympyDiagramPrimitivesSpec | null;
   rdkitSpec?: RdkitDiagramSpec | null;
+  modelSpec?: VerificationModelSpec | null;
   costTracker: QuestionCostTracker;
   deps: PipelineJobHandlersDeps;
 }): Promise<{
   draft: QuestionDraft;
   vlmVerified: boolean;
+  diagramPrimitives: SympyDiagramPrimitivesSpec | null;
   gateLog: ValidationGateLog | null;
 }> {
   const stage3Res = await executeStage3DiagramAndVlm({
     questionId: params.questionId,
     draft: params.draft,
+    requiresDiagram: params.requiresDiagram,
     providers: params.deps.providers,
     diagramPrimitives: params.diagramPrimitives,
     rdkitSpec: params.rdkitSpec,
+    modelSpec: params.modelSpec,
     costTracker: params.costTracker,
     gateLogWriter: params.deps.questionStore,
     runSympySandbox: params.deps.sandboxExecutors?.runSympySandbox,
     runRdkitSandbox: params.deps.sandboxExecutors?.runRdkitSandbox,
   });
 
-  assertVlmGatePassed(stage3Res.vlmGate);
+  assertVlmGatePassed(
+    stage3Res.vlmGate,
+    (stage3Res.synthesis.diagramPrimitives ??
+      params.diagramPrimitives ??
+      null) as Record<string, unknown> | null,
+  );
 
   return {
     draft: stage3Res.draft,
     vlmVerified: stage3Res.vlmVerified,
+    diagramPrimitives:
+      stage3Res.synthesis.diagramPrimitives ?? params.diagramPrimitives ?? null,
     gateLog: stage3Res.vlmGate.gateLog,
   };
+}
+
+interface Stage4ProgressAccumulator {
+  gateLogs: ValidationGateLog[];
+  dualSolverResult?: NonNullable<PipelineJobState['dualSolverResult']>;
+  similarityResult?: NonNullable<PipelineJobState['similarityResult']>;
+  qualityResult?: NonNullable<PipelineJobState['qualityResult']>;
+}
+
+function hasPassedGateLog(
+  logs: readonly ValidationGateLog[] | undefined,
+  gateName: ValidationGateLog['gate_name'],
+): boolean {
+  return Boolean(logs?.some((log) => log.gate_name === gateName && log.passed));
 }
 
 async function runStage4ChecksForDraft(params: {
@@ -490,14 +608,22 @@ async function runStage4ChecksForDraft(params: {
   draft: QuestionDraft;
   costTracker: QuestionCostTracker;
   deps: PipelineJobHandlersDeps;
+  progressOut?: Stage4ProgressAccumulator;
 }) {
   const { questionId, draft, costTracker, deps } = params;
+  const stage4Logs: ValidationGateLog[] = [];
+  const pushLog = (log: ValidationGateLog | null | undefined) => {
+    if (!log) return;
+    stage4Logs.push(log);
+    params.progressOut?.gateLogs.push(log);
+  };
 
   const structuralOut = await validateQuestionStructure({
     questionId,
     draft,
     gateLogWriter: deps.questionStore,
   });
+  pushLog(structuralOut.gateLog);
   assertStructuralValidationPassed(structuralOut);
 
   const dualSolverOut = await runDualSolverGate({
@@ -509,7 +635,18 @@ async function runStage4ChecksForDraft(params: {
     sandboxOptions: deps.sandboxOptions,
     gateLogWriter: deps.questionStore,
   });
+  pushLog(dualSolverOut.gateLog);
   assertDualSolverGatePassed(dualSolverOut);
+  costTracker.enableDeadlineBypass();
+  const dualSolverResult = {
+    solverAModel: dualSolverOut.solver_a_model,
+    solverBModel: dualSolverOut.solver_b_model,
+    solverAgreementType: dualSolverOut.agreement_type!,
+    isRankDecider: dualSolverOut.is_rank_decider,
+  };
+  if (params.progressOut) {
+    params.progressOut.dualSolverResult = dualSolverResult;
+  }
 
   const similarityOut = await runSimilarityGate({
     questionId,
@@ -519,7 +656,17 @@ async function runStage4ChecksForDraft(params: {
     costTracker,
     gateLogWriter: deps.questionStore,
   });
+  pushLog(similarityOut.gateLog);
+  pushLog(similarityOut.duplicateGateLog);
   assertSimilarityGatePassed(similarityOut);
+  const similarityResult = {
+    pyqSimilarityScore: similarityOut.pyq_similarity_score,
+    duplicateSimilarityScore: similarityOut.duplicate_similarity_score,
+    embedding: [...similarityOut.embedding],
+  };
+  if (params.progressOut) {
+    params.progressOut.similarityResult = similarityResult;
+  }
 
   const qualityOut = await runSyllabusQualityGate({
     questionId,
@@ -529,7 +676,16 @@ async function runStage4ChecksForDraft(params: {
     gateLogWriter: deps.questionStore,
     minQualityScore: deps.minQualityScore,
   });
+  pushLog(qualityOut.gateLog);
+  pushLog(qualityOut.qualityGateLog);
   assertSyllabusQualityPassed(qualityOut);
+  const qualityResult = {
+    qualityScore: qualityOut.quality_score,
+    syllabusVerified: qualityOut.syllabus_verified,
+  };
+  if (params.progressOut) {
+    params.progressOut.qualityResult = qualityResult;
+  }
 
   const consistencyOut = await runSolutionConsistencyGate({
     questionId,
@@ -538,35 +694,14 @@ async function runStage4ChecksForDraft(params: {
     costTracker,
     gateLogWriter: deps.questionStore,
   });
+  pushLog(consistencyOut.gateLog);
   assertSolutionConsistencyPassed(consistencyOut);
-
-  const stage4Logs: ValidationGateLog[] = [
-    ...(structuralOut.gateLog ? [structuralOut.gateLog] : []),
-    dualSolverOut.gateLog,
-    similarityOut.gateLog,
-    similarityOut.duplicateGateLog,
-    qualityOut.gateLog,
-    qualityOut.qualityGateLog,
-    consistencyOut.gateLog,
-  ];
 
   return {
     gateLogs: stage4Logs,
-    dualSolverResult: {
-      solverAModel: dualSolverOut.solver_a_model,
-      solverBModel: dualSolverOut.solver_b_model,
-      solverAgreementType: dualSolverOut.agreement_type!,
-      isRankDecider: dualSolverOut.is_rank_decider,
-    },
-    similarityResult: {
-      pyqSimilarityScore: similarityOut.pyq_similarity_score,
-      duplicateSimilarityScore: similarityOut.duplicate_similarity_score,
-      embedding: [...similarityOut.embedding],
-    },
-    qualityResult: {
-      qualityScore: qualityOut.quality_score,
-      syllabusVerified: qualityOut.syllabus_verified,
-    },
+    dualSolverResult,
+    similarityResult,
+    qualityResult,
   };
 }
 
@@ -684,6 +819,20 @@ export function createPipelineJobHandlers(
       const state = (job.data.data ?? {}) as PipelineJobState;
 
       await assertBatchHealthy(batchId, deps.batchRepository);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      assertQuestionWithinDeadline({ questionId, stage: 'ideation', deadlineMs });
+
+      const effectiveIdeationDataSource: IdeationDataSource =
+        deps.ideationDataSource.fetchChapterPyqWeights ||
+        (!deps.loadChapterPyqWeights && !deps.chapterWeightsDb)
+          ? deps.ideationDataSource
+          : {
+              ...deps.ideationDataSource,
+              fetchChapterPyqWeights:
+                deps.loadChapterPyqWeights ??
+                (({ sub_branch: sb }) =>
+                  loadChapterPyqWeightsFromDb(deps.chapterWeightsDb!, sb)),
+            };
 
       const composition = await sampleIdeationComposition(
         {
@@ -694,9 +843,19 @@ export function createPipelineJobHandlers(
           chapter,
           seed: typeof state.seed === 'number' ? state.seed : undefined,
         },
-        deps.ideationDataSource,
+        effectiveIdeationDataSource,
         { trackBlueprintUsage: true },
       );
+
+      const recentPublishedStems = effectiveIdeationDataSource.fetchRecentPublishedStems
+        ? sanitizeRecentPublishedStems(
+            await effectiveIdeationDataSource.fetchRecentPublishedStems({
+              sub_branch: composition.sub_branch,
+              chapter: composition.chapter,
+              limit: RECENT_PUBLISHED_STEMS_LIMIT,
+            }),
+          )
+        : [];
 
       await deps.questionStore.ensureDraftQuestion({
         questionId,
@@ -707,6 +866,8 @@ export function createPipelineJobHandlers(
       const nextState: PipelineJobState = {
         ...state,
         composition,
+        recentPublishedStems,
+        deadlineMs,
         currentStatus: 'draft',
       };
 
@@ -735,18 +896,38 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
       const costBefore = tracker.getSnapshot().estimatedCostUsd;
 
       try {
+        assertQuestionWithinDeadline({ questionId, stage: 'generation', deadlineMs });
+        const recentPublishedStems =
+          state.recentPublishedStems !== undefined
+            ? sanitizeRecentPublishedStems(state.recentPublishedStems)
+            : deps.ideationDataSource.fetchRecentPublishedStems
+              ? sanitizeRecentPublishedStems(
+                  await deps.ideationDataSource.fetchRecentPublishedStems({
+                    sub_branch: composition.sub_branch,
+                    chapter: composition.chapter,
+                    limit: RECENT_PUBLISHED_STEMS_LIMIT,
+                  }),
+                )
+              : [];
+
         if (composition.verification_route === 'rag') {
+          const ncertComposition = enforceNcertInorganicComposition(
+            composition,
+            'stage2_rag_grounding',
+          );
           const answerLayout = rollTargetAnswerLayout({
-            questionType: composition.question_type,
+            questionType: ncertComposition.question_type,
           });
           const genRes = await deps.providers.generator.generateRagQuestion(
             {
-              composition,
+              composition: ncertComposition,
               ...answerLayout,
+              ...(recentPublishedStems.length > 0 ? { recentPublishedStems } : {}),
             },
             {
               questionId,
@@ -770,7 +951,10 @@ export function createPipelineJobHandlers(
 
           const nextState: PipelineJobState = {
             ...state,
+            composition: ncertComposition,
+            recentPublishedStems,
             draft: genRes.data,
+            deadlineMs,
             costSnapshot: snap,
           };
 
@@ -789,8 +973,21 @@ export function createPipelineJobHandlers(
           return { stage: 'generation', route: 'rag' };
         }
 
+        const requiresDiagram =
+          state.requiresDiagram ??
+          requiresQuestionDiagram({
+            questionId,
+            sub_branch: composition.sub_branch,
+            chapter: composition.chapter,
+            composition,
+          });
+
         const modelRes = await deps.providers.generator.generateVerificationModel(
-          { composition },
+          {
+            composition,
+            requiresDiagram,
+            ...(recentPublishedStems.length > 0 ? { recentPublishedStems } : {}),
+          },
           {
             questionId,
             batchId,
@@ -813,7 +1010,10 @@ export function createPipelineJobHandlers(
 
         const nextState: PipelineJobState = {
           ...state,
+          recentPublishedStems,
+          requiresDiagram,
           modelSpec: modelRes.data,
+          deadlineMs,
           costSnapshot: snap,
         };
 
@@ -865,10 +1065,12 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
       const costBefore = tracker.getSnapshot().estimatedCostUsd;
 
       try {
+        assertQuestionWithinDeadline({ questionId, stage: 'verification', deadlineMs });
         let verifiedDraft: QuestionDraft;
         let subjectGateLog: ValidationGateLog;
 
@@ -914,6 +1116,14 @@ export function createPipelineJobHandlers(
           subjectGateLog = res.gateLog;
         }
 
+        const paragraphMismatch = getParagraphCorrectAnswerMismatch(verifiedDraft);
+        if (paragraphMismatch) {
+          throw new SympyVerificationError(paragraphMismatch, {
+            failureStage: 'stage2_prose_consistency',
+            errorType: 'DistractorEquivalenceError',
+          });
+        }
+
         const snap = tracker.getSnapshot();
         const costDelta = Math.max(0, snap.estimatedCostUsd - costBefore);
 
@@ -947,12 +1157,27 @@ export function createPipelineJobHandlers(
           state,
         );
 
+        const requiresDiagram =
+          state.requiresDiagram ??
+          requiresQuestionDiagram({
+            questionId,
+            sub_branch: composition.sub_branch,
+            chapter: composition.chapter,
+            composition,
+            statement: verifiedDraft.statement,
+            modelingNotes: state.modelSpec?.modeling_notes ?? null,
+            atomicConcepts: verifiedDraft.atomic_concepts,
+            apparatusOrObject: verifiedDraft.apparatus_or_object,
+          });
+
         const nextState: PipelineJobState = {
           ...state,
+          requiresDiagram,
           draft: verifiedDraft,
           diagramPrimitives: diagramSpecs.diagramPrimitives,
           rdkitSpec: diagramSpecs.rdkitSpec,
           gateLogs: mergeGateLogs(state.gateLogs ?? [], [subjectGateLog]),
+          deadlineMs,
           costSnapshot: snap,
         };
 
@@ -983,6 +1208,7 @@ export function createPipelineJobHandlers(
 
         if (
           !(err instanceof QuestionBudgetExceededError) &&
+          !(err instanceof QuestionDeadlineExceededError) &&
           currentRepairAttempt < MAX_REPAIR_ATTEMPTS &&
           tracker.canAfford().allowed
         ) {
@@ -998,6 +1224,7 @@ export function createPipelineJobHandlers(
           const repairState: PipelineJobState = {
             ...state,
             draft: fallbackDraft,
+            deadlineMs,
             costSnapshot: snap,
             repairFeedback: extractRepairFeedback(err),
           };
@@ -1042,15 +1269,31 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
       const costBefore = tracker.getSnapshot().estimatedCostUsd;
 
       try {
+        assertQuestionWithinDeadline({ questionId, stage: 'diagram', deadlineMs });
+        const requiresDiagram =
+          state.requiresDiagram ??
+          requiresQuestionDiagram({
+            questionId,
+            sub_branch: draft.sub_branch,
+            chapter: draft.chapter,
+            composition,
+            statement: draft.statement,
+            modelingNotes: state.modelSpec?.modeling_notes ?? null,
+            atomicConcepts: draft.atomic_concepts,
+            apparatusOrObject: draft.apparatus_or_object,
+          });
         const stage3 = await runStage3ChecksForDraft({
           questionId,
           draft,
+          requiresDiagram,
           diagramPrimitives: state.diagramPrimitives,
           rdkitSpec: state.rdkitSpec,
+          modelSpec: state.modelSpec,
           costTracker: tracker,
           deps,
         });
@@ -1079,11 +1322,14 @@ export function createPipelineJobHandlers(
 
         const nextState: PipelineJobState = {
           ...state,
+          requiresDiagram,
+          diagramPrimitives: stage3.diagramPrimitives,
           draft: stage3.draft,
           vlmVerified: stage3.vlmVerified,
           gateLogs: stage3.gateLog
             ? mergeGateLogs(state.gateLogs ?? [], [stage3.gateLog])
             : (state.gateLogs ?? []),
+          deadlineMs,
           costSnapshot: snap,
         };
 
@@ -1111,17 +1357,31 @@ export function createPipelineJobHandlers(
         const snap = tracker.getSnapshot();
         const costDelta = Math.max(0, snap.estimatedCostUsd - costBefore);
         const currentRepairAttempt = job.data.repairAttempt ?? 0;
+        const failureFeedback = extractRepairFeedback(err);
+        const maxRepairAttemptsForFailure = isDuplicateSimilarityRejection(err)
+          ? 0
+          : failureFeedback.failureStage === 'stage4_similarity'
+            ? 1
+            : MAX_REPAIR_ATTEMPTS;
 
         if (
           !(err instanceof QuestionBudgetExceededError) &&
-          currentRepairAttempt < MAX_REPAIR_ATTEMPTS &&
+          !(err instanceof QuestionDeadlineExceededError) &&
+          currentRepairAttempt < maxRepairAttemptsForFailure &&
           tracker.canAfford().allowed
         ) {
           await deps.batchRepository.incrementCounters(batchId, { costUsd: costDelta });
           const repairState: PipelineJobState = {
             ...state,
+            ...(err instanceof VlmConsistencyGateError && err.diagramPrimitives
+              ? {
+                  diagramPrimitives:
+                    err.diagramPrimitives as unknown as SympyDiagramPrimitivesSpec,
+                }
+              : {}),
+            deadlineMs,
             costSnapshot: snap,
-            repairFeedback: extractRepairFeedback(err),
+            repairFeedback: failureFeedback,
           };
           await enqueueStageJob(deps.queues.repair, {
             batchId,
@@ -1162,15 +1422,19 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
       const costBefore = tracker.getSnapshot().estimatedCostUsd;
+      const stage4Progress: Stage4ProgressAccumulator = { gateLogs: [] };
 
       try {
+        assertQuestionWithinDeadline({ questionId, stage: 'validation', deadlineMs });
         const stage4 = await runStage4ChecksForDraft({
           questionId,
           draft,
           costTracker: tracker,
           deps,
+          progressOut: stage4Progress,
         });
 
         const snap = tracker.getSnapshot();
@@ -1213,6 +1477,7 @@ export function createPipelineJobHandlers(
           dualSolverResult: stage4.dualSolverResult,
           similarityResult: stage4.similarityResult,
           qualityResult: stage4.qualityResult,
+          deadlineMs,
           costSnapshot: snap,
         };
 
@@ -1240,17 +1505,35 @@ export function createPipelineJobHandlers(
         const snap = tracker.getSnapshot();
         const costDelta = Math.max(0, snap.estimatedCostUsd - costBefore);
         const currentRepairAttempt = job.data.repairAttempt ?? 0;
+        const failureFeedback = extractRepairFeedback(err);
+        const maxRepairAttemptsForFailure = isDuplicateSimilarityRejection(err)
+          ? 0
+          : failureFeedback.failureStage === 'stage4_similarity'
+            ? 1
+            : MAX_REPAIR_ATTEMPTS;
 
         if (
           !(err instanceof QuestionBudgetExceededError) &&
-          currentRepairAttempt < MAX_REPAIR_ATTEMPTS &&
+          !(err instanceof QuestionDeadlineExceededError) &&
+          currentRepairAttempt < maxRepairAttemptsForFailure &&
           tracker.canAfford().allowed
         ) {
           await deps.batchRepository.incrementCounters(batchId, { costUsd: costDelta });
           const repairState: PipelineJobState = {
             ...state,
+            gateLogs: mergeGateLogs(state.gateLogs ?? [], stage4Progress.gateLogs),
+            ...(stage4Progress.dualSolverResult
+              ? { dualSolverResult: stage4Progress.dualSolverResult }
+              : {}),
+            ...(stage4Progress.similarityResult
+              ? { similarityResult: stage4Progress.similarityResult }
+              : {}),
+            ...(stage4Progress.qualityResult
+              ? { qualityResult: stage4Progress.qualityResult }
+              : {}),
+            deadlineMs,
             costSnapshot: snap,
-            repairFeedback: extractRepairFeedback(err),
+            repairFeedback: failureFeedback,
           };
           await enqueueStageJob(deps.queues.repair, {
             batchId,
@@ -1291,7 +1574,8 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
       const costBefore = tracker.getSnapshot().estimatedCostUsd;
       const initialFailure = state.repairFeedback ?? {
         failureStage: 'stage4_validation',
@@ -1311,6 +1595,27 @@ export function createPipelineJobHandlers(
         qualityResult: NonNullable<PipelineJobState['qualityResult']>;
       } | null = null;
 
+      const isSympyDiagramBranch =
+        composition.sub_branch === 'physics' ||
+        composition.sub_branch === 'physical_chem' ||
+        composition.sub_branch === 'math';
+      const initialRequiresSympyDiagram =
+        isSympyDiagramBranch &&
+        (state.requiresDiagram === true ||
+          requiresQuestionDiagram({
+            questionId,
+            sub_branch: composition.sub_branch,
+            chapter: composition.chapter,
+            composition,
+            statement: draft.statement,
+            modelingNotes: state.modelSpec?.modeling_notes ?? null,
+            atomicConcepts: draft.atomic_concepts,
+            apparatusOrObject: draft.apparatus_or_object,
+          }) ||
+          (typeof draft.diagram_source === 'string' && draft.diagram_source.trim().length > 0) ||
+          isNonEmptyDiagramPrimitives(state.diagramPrimitives) ||
+          isNonEmptyDiagramPrimitives(state.modelSpec?.diagram_primitives));
+
       try {
         const repairRes = await runRepairLoop({
           questionId,
@@ -1319,6 +1624,10 @@ export function createPipelineJobHandlers(
           initialDraft: draft,
           initialStatus: state.currentStatus ?? 'draft',
           initialFailure,
+          originalModelSpec: state.modelSpec ?? null,
+          initialDiagramPrimitives:
+            (state.diagramPrimitives as Record<string, unknown> | null | undefined) ?? null,
+          requiresDiagram: initialRequiresSympyDiagram,
           providers: deps.providers,
           costTracker: tracker,
           stateStore: deps.questionStore.repairStore,
@@ -1330,10 +1639,22 @@ export function createPipelineJobHandlers(
           }) => {
             let verifiedDraft = candidateDraft;
             let collectedLogs: ValidationGateLog[] = [...(state.gateLogs ?? [])];
+            let candidateDiagramPrimitives = state.diagramPrimitives ?? null;
 
-            // Re-run Stage 2 verification if spec was updated or subject_verifier hasn't passed yet
             if (updatedVerificationSpec) {
               if (updatedVerificationSpec.verification_route === 'sympy') {
+                if (
+                  initialRequiresSympyDiagram &&
+                  !isNonEmptyDiagramPrimitives(updatedVerificationSpec.diagram_primitives)
+                ) {
+                  throw new SympyVerificationError(
+                    `stage4_repair cannot strip or empty diagram_primitives on a diagram-locked ${composition.sub_branch} question`,
+                    {
+                      failureStage: 'stage4_repair_diagram_policy',
+                      errorType: 'ValidationError',
+                    },
+                  );
+                }
                 const s2 = await executeSympyModelVerificationAndWrapProse({
                   composition,
                   modelSpec: updatedVerificationSpec,
@@ -1343,8 +1664,23 @@ export function createPipelineJobHandlers(
                   sandboxOptions: deps.sandboxOptions,
                 });
                 verifiedDraft = s2.draft;
+                candidateDiagramPrimitives = isNonEmptyDiagramPrimitives(
+                  updatedVerificationSpec.diagram_primitives,
+                )
+                  ? (updatedVerificationSpec.diagram_primitives as unknown as SympyDiagramPrimitivesSpec)
+                  : null;
                 collectedLogs = mergeGateLogs(collectedLogs, [s2.gateLog]);
               } else {
+                if (
+                  state.modelSpec?.verification_route === 'rdkit' &&
+                  state.modelSpec.rdkit_payload?.render_svg === true &&
+                  updatedVerificationSpec.rdkit_payload?.render_svg === false
+                ) {
+                  throw new RdkitVerificationError(
+                    'stage4_repair cannot flip rdkit_payload.render_svg to false when render_svg was originally true',
+                    { failureStage: 'stage4_repair_diagram_policy', errorType: 'ValidationError' },
+                  );
+                }
                 const s2 = await executeRdkitModelVerificationAndWrapProse({
                   composition,
                   modelSpec: updatedVerificationSpec,
@@ -1376,6 +1712,12 @@ export function createPipelineJobHandlers(
                     sub_branch: verifiedDraft.sub_branch,
                     declared_constants: verifiedDraft.declared_constants,
                     numerical_tolerance: verifiedDraft.numerical_tolerance ?? null,
+                    ...(isNonEmptyDiagramPrimitives(candidateDiagramPrimitives)
+                      ? {
+                          diagram_primitives:
+                            candidateDiagramPrimitives as unknown as Record<string, unknown>,
+                        }
+                      : {}),
                   },
                   deps.sandboxOptions,
                 );
@@ -1464,32 +1806,69 @@ export function createPipelineJobHandlers(
               }
             }
 
-            // Re-run Stage 3 Diagram & VLM check
+            const paragraphMismatch = getParagraphCorrectAnswerMismatch(verifiedDraft);
+            if (paragraphMismatch) {
+              return {
+                passed: false,
+                failure: {
+                  failureStage: 'stage2_prose_consistency',
+                  feedback: paragraphMismatch,
+                },
+              };
+            }
+
+            if (
+              initialRequiresSympyDiagram &&
+              !updatedVerificationSpec &&
+              !(
+                typeof verifiedDraft.diagram_source === 'string' &&
+                verifiedDraft.diagram_source.trim().length > 0
+              ) &&
+              !isNonEmptyDiagramPrimitives(candidateDiagramPrimitives)
+            ) {
+              throw new SympyVerificationError(
+                `stage4_repair cannot null out diagram_source on a diagram-locked ${composition.sub_branch} question`,
+                {
+                  failureStage: 'stage4_repair_diagram_policy',
+                  errorType: 'ValidationError',
+                },
+              );
+            }
+
+            // Re-run Stage 3 Diagram & VLM check and full Stage 4 gates
             const s3 = await runStage3ChecksForDraft({
               questionId,
               draft: verifiedDraft,
-              diagramPrimitives: state.diagramPrimitives,
+              requiresDiagram: initialRequiresSympyDiagram,
+              diagramPrimitives: candidateDiagramPrimitives,
               rdkitSpec: state.rdkitSpec,
+              modelSpec: updatedVerificationSpec ?? state.modelSpec,
               costTracker: iterTracker,
               deps,
             });
             verifiedDraft = s3.draft;
+            const stage3VlmVerified = s3.vlmVerified;
             if (s3.gateLog) {
               collectedLogs = mergeGateLogs(collectedLogs, [s3.gateLog]);
             }
 
-            // Re-run Stage 4 all 5 gates
-            const s4 = await runStage4ChecksForDraft({
-              questionId,
-              draft: verifiedDraft,
-              costTracker: iterTracker,
-              deps,
-            });
-            collectedLogs = mergeGateLogs(collectedLogs, s4.gateLogs);
+            const repairStage4Progress: Stage4ProgressAccumulator = { gateLogs: [] };
+            let s4: Awaited<ReturnType<typeof runStage4ChecksForDraft>>;
+            try {
+              s4 = await runStage4ChecksForDraft({
+                questionId,
+                draft: verifiedDraft,
+                costTracker: iterTracker,
+                deps,
+                progressOut: repairStage4Progress,
+              });
+            } finally {
+              collectedLogs = mergeGateLogs(collectedLogs, repairStage4Progress.gateLogs);
+            }
 
             latestVerificationArtifacts = {
               draft: verifiedDraft,
-              vlmVerified: s3.vlmVerified,
+              vlmVerified: stage3VlmVerified,
               gateLogs: collectedLogs,
               dualSolverResult: s4.dualSolverResult,
               similarityResult: s4.similarityResult,
@@ -1588,6 +1967,7 @@ export function createPipelineJobHandlers(
           dualSolverResult: artifacts.dualSolverResult,
           similarityResult: artifacts.similarityResult,
           qualityResult: artifacts.qualityResult,
+          deadlineMs,
           costSnapshot: snap,
         };
 
@@ -1612,12 +1992,21 @@ export function createPipelineJobHandlers(
         if (err instanceof BatchCircuitBreakerError) {
           throw new UnrecoverableError(err.message);
         }
-        if (isTransientError(err)) {
-          throw err;
-        }
-        throw new UnrecoverableError(
-          err instanceof Error ? err.message : 'Repair handler failed',
-        );
+        // Repair loop already executes MAX_REPAIR_ATTEMPTS bounded retries; never let BullMQ
+        // re-run a second full repair cycle from attempt=1 on unhandled/transient repair errors.
+        const snap = tracker.getSnapshot();
+        const costDelta = Math.max(0, snap.estimatedCostUsd - costBefore);
+        return haltQuestionFailure({
+          questionId,
+          batchId,
+          currentStatus: state.currentStatus ?? 'repairing',
+          failureStage: 'repair',
+          repairAttempts: job.data.repairAttempt ?? 0,
+          tracker,
+          costDelta,
+          error: err,
+          deps,
+        });
       }
     },
 
@@ -1638,7 +2027,10 @@ export function createPipelineJobHandlers(
 
       await assertBatchHealthy(batchId, deps.batchRepository);
 
-      const tracker = hydrateCostTracker(questionId, state, deps);
+      const deadlineMs = resolveQuestionDeadlineMs(state, deps);
+      // Never kill a question on deadline in Stage 5 publish after Dual-Solver already passed.
+      const tracker = hydrateCostTracker(questionId, state, deps, deadlineMs);
+      tracker.enableDeadlineBypass();
       const snap = tracker.getSnapshot();
 
       const publishRes = await publishValidatedQuestion(

@@ -72,11 +72,14 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
   return (
     <section
       aria-label="Question filters"
-      className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
+      className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
     >
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <div className="lg:col-span-2">
-          <label htmlFor="filter-search" className="block text-xs font-medium text-slate-600">
+          <label
+            htmlFor="filter-search"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
             Search statement, chapter, or topic
           </label>
           <input
@@ -91,12 +94,15 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
               })
             }
             placeholder="e.g. rolling cylinder, SN2, Gauss…"
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
           />
         </div>
 
         <div>
-          <label htmlFor="filter-subject" className="block text-xs font-medium text-slate-600">
+          <label
+            htmlFor="filter-subject"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
             Subject
           </label>
           <select
@@ -127,7 +133,7 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                 page: 1,
               });
             }}
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
           >
             <option value="">All subjects</option>
             {SUBJECTS.map((subject) => (
@@ -139,7 +145,10 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
         </div>
 
         <div>
-          <label htmlFor="filter-chapter" className="block text-xs font-medium text-slate-600">
+          <label
+            htmlFor="filter-chapter"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
             Chapter
           </label>
           <select
@@ -152,7 +161,7 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                 page: 1,
               })
             }
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
           >
             <option value="">All chapters ({availableChapters.length})</option>
             {availableChapters.map((chapter) => (
@@ -164,7 +173,10 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
         </div>
 
         <div>
-          <label htmlFor="filter-difficulty" className="block text-xs font-medium text-slate-600">
+          <label
+            htmlFor="filter-difficulty"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
             Difficulty
           </label>
           <select
@@ -177,7 +189,7 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                 page: 1,
               })
             }
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
           >
             <option value="">Any difficulty</option>
             {DIFFICULTY_LEVELS.map((level) => (
@@ -189,7 +201,10 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
         </div>
 
         <div>
-          <label htmlFor="filter-type" className="block text-xs font-medium text-slate-600">
+          <label
+            htmlFor="filter-type"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+          >
             Format
           </label>
           <select
@@ -202,7 +217,7 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                 page: 1,
               })
             }
-            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:outline-2 focus:outline-indigo-600/20 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-indigo-400 dark:focus:outline-indigo-400/20"
           >
             <option value="">All formats</option>
             {QUESTION_TYPES.map((qType) => (
@@ -215,11 +230,13 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
       </div>
 
       {(filters.subject === 'Chemistry' || hasActiveFilters) && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-1.5">
             {availableSubBranches.length > 1 && (
               <>
-                <span className="mr-1 text-xs font-medium text-slate-500">Branch:</span>
+                <span className="mr-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Branch:
+                </span>
                 <button
                   type="button"
                   onClick={() =>
@@ -232,8 +249,8 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                   }
                   className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
                     !filters.sub_branch
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                   }`}
                 >
                   All
@@ -258,8 +275,8 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
                       }}
                       className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
                         active
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                       }`}
                     >
                       {SUB_BRANCH_LABELS[branch]}
@@ -274,7 +291,7 @@ export function FilterBar({ filters, onChange }: FilterBarProps) {
             <button
               type="button"
               onClick={() => onChange({ page: 1, limit: filters.limit ?? 20 })}
-              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+              className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               Reset all filters
             </button>

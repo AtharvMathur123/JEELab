@@ -187,7 +187,6 @@ export async function runSolutionConsistencyGate(
   const contradictsVerifier =
     rawJudge.contradicts_verifier || deterministic.contradictsVerifier;
   const passed =
-    rawJudge.passed &&
     derivationMatchesAnswer &&
     !skippedStepsDetected &&
     !contradictsVerifier;

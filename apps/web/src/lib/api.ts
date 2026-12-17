@@ -4,14 +4,20 @@ import {
   CreateFlagRequestSchema,
   CreateFlagResponseSchema,
   LeaderboardResponseSchema,
+  ListMockTestsResponseSchema,
   LoginRequestSchema,
+  MockTestAttemptDetailResponseSchema,
   OAuthRequestSchema,
   PaginatedQuestionsResponseSchema,
   PublicQuestionDetailSchema,
   QuestionSolutionResponseSchema,
+  SaveMockTestResponseRequestSchema,
+  SaveMockTestResponseResultSchema,
   SignupRequestSchema,
+  StartMockTestResponseSchema,
   SubmitAnswerRequestSchema,
   SubmitAnswerResponseSchema,
+  SubmitMockTestResponseSchema,
   UserStatsSchema,
   type AuthSessionResponse,
   type AuthUser,
@@ -19,15 +25,21 @@ import {
   type CreateFlagResponse,
   type LeaderboardQuery,
   type LeaderboardResponse,
+  type ListMockTestsResponse,
   type LoginRequest,
+  type MockTestAttemptDetailResponse,
   type OAuthRequest,
   type PaginatedQuestionsResponse,
   type PublicQuestionDetail,
   type QuestionListQuery,
   type QuestionSolutionResponse,
+  type SaveMockTestResponseRequest,
+  type SaveMockTestResponseResult,
   type SignupRequest,
+  type StartMockTestResponse,
   type SubmitAnswerRequest,
   type SubmitAnswerResponse,
+  type SubmitMockTestResponse,
   type UserStats,
 } from '@jeelab/shared';
 import { z } from 'zod';
@@ -77,7 +89,7 @@ function buildUrl(path: string, params?: Record<string, string | number | undefi
 async function requestJson<T>(
   path: string,
   options: {
-    method?: 'GET' | 'POST';
+    method?: 'GET' | 'POST' | 'PATCH';
     body?: unknown;
     params?: Record<string, string | number | undefined>;
     signal?: AbortSignal;
@@ -280,4 +292,63 @@ export async function flagQuestion(
     body: payload,
     schema: CreateFlagResponseSchema,
   });
+}
+
+export async function listMockTests(signal?: AbortSignal): Promise<ListMockTestsResponse> {
+  return requestJson('/api/tests', {
+    method: 'GET',
+    signal,
+    schema: ListMockTestsResponseSchema,
+  });
+}
+
+export async function startMockTest(testId: string): Promise<StartMockTestResponse> {
+  return requestJson(`/api/tests/${encodeURIComponent(testId)}/start`, {
+    method: 'POST',
+    schema: StartMockTestResponseSchema,
+  });
+}
+
+export async function getMockTestAttempt(
+  testId: string,
+  attemptId: string,
+  signal?: AbortSignal,
+): Promise<MockTestAttemptDetailResponse> {
+  return requestJson(
+    `/api/tests/${encodeURIComponent(testId)}/attempts/${encodeURIComponent(attemptId)}`,
+    {
+      method: 'GET',
+      signal,
+      schema: MockTestAttemptDetailResponseSchema,
+    },
+  );
+}
+
+export async function saveMockTestResponse(
+  testId: string,
+  attemptId: string,
+  input: SaveMockTestResponseRequest,
+): Promise<SaveMockTestResponseResult> {
+  const payload = SaveMockTestResponseRequestSchema.parse(input);
+  return requestJson(
+    `/api/tests/${encodeURIComponent(testId)}/attempts/${encodeURIComponent(attemptId)}/response`,
+    {
+      method: 'PATCH',
+      body: payload,
+      schema: SaveMockTestResponseResultSchema,
+    },
+  );
+}
+
+export async function submitMockTestAttempt(
+  testId: string,
+  attemptId: string,
+): Promise<SubmitMockTestResponse> {
+  return requestJson(
+    `/api/tests/${encodeURIComponent(testId)}/attempts/${encodeURIComponent(attemptId)}/submit`,
+    {
+      method: 'POST',
+      schema: SubmitMockTestResponseSchema,
+    },
+  );
 }

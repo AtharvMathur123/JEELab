@@ -8,6 +8,7 @@ const ALL_APP_TABLES = [
   'pyq_blueprints',
   'pyq_archive',
   'inorganic_knowledge_base',
+  'chapter_pyq_weights',
   'generation_batches',
   'questions',
   'validation_gate_logs',
@@ -365,6 +366,7 @@ describe('Phase 1 Strict RLS Policies, BFF/Worker Roles & Syllabus Seeds', () =>
         'pyq_blueprints',
         'atomic_concepts',
         'inorganic_knowledge_base',
+        'chapter_pyq_weights',
         'generation_batches',
         'validation_gate_logs',
         'validation_disagreements',
@@ -463,7 +465,7 @@ describe('Phase 1 Strict RLS Policies, BFF/Worker Roles & Syllabus Seeds', () =>
 
     const totalConcepts = conceptsRes.rows.reduce((acc, r) => acc + Number(r.cnt), 0);
     expect(totalConcepts).toBeGreaterThanOrEqual(150);
-    expect(totalConcepts).toBeLessThanOrEqual(300);
+    expect(totalConcepts).toBeLessThanOrEqual(400);
 
     const branches = new Set(conceptsRes.rows.map((r) => r.sub_branch));
     expect(branches).toEqual(
@@ -499,7 +501,7 @@ describe('Phase 1 Strict RLS Policies, BFF/Worker Roles & Syllabus Seeds', () =>
        GROUP BY source`,
     );
     expect(new Set(factsRes.rows.map((r) => r.source))).toEqual(
-      new Set(['NCERT', 'JD_Lee']),
+      new Set(['NCERT']),
     );
     const totalFacts = factsRes.rows.reduce((acc, r) => acc + Number(r.cnt), 0);
     expect(totalFacts).toBeGreaterThanOrEqual(25);

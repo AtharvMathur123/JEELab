@@ -318,19 +318,20 @@ async function persistAutoValidatedInExecutor(params: {
          verification_script = $11,
          verification_output = $12::jsonb,
          distractors_verified = $13,
-         solver_a_model = $14,
-         solver_b_model = $15,
-         solver_agreement_type = $16,
-         repair_attempts = $17,
-         total_tokens_used = $18,
-         estimated_cost_usd = $19,
-         quality_score = $20,
-         syllabus_verified = $21,
-         duplicate_similarity_score = $22,
-         pyq_similarity_score = $23,
-         embedding = $24::public.vector(1536)
+         difficulty = $14,
+         solver_a_model = $15,
+         solver_b_model = $16,
+         solver_agreement_type = $17,
+         repair_attempts = $18,
+         total_tokens_used = $19,
+         estimated_cost_usd = $20,
+         quality_score = $21,
+         syllabus_verified = $22,
+         duplicate_similarity_score = $23,
+         pyq_similarity_score = $24,
+         embedding = $25::public.vector(1536)
      FROM cfg
-     WHERE q.id = $25`,
+     WHERE q.id = $26`,
     [
       'all Stage 2-4 validation gates passed',
       draft.statement,
@@ -345,6 +346,7 @@ async function persistAutoValidatedInExecutor(params: {
       draft.verification_script,
       JSON.stringify(draft.verification_output),
       draft.distractors_verified,
+      draft.difficulty ?? 'medium',
       input.solverAModel,
       input.solverBModel,
       input.solverAgreementType,
@@ -579,7 +581,7 @@ export async function markQuestionAutoValidated(
 /**
  * Stage 5 Auto-Publisher:
  * Verifies every Section 5 Rule 8 gate proof (subject_verifier, dual_solver with
- * explicit assumptions, pyq_similarity <= 0.78, syllabus_check, and vlm when a
+ * explicit assumptions, pyq_similarity <= 0.85, syllabus_check, and vlm when a
  * diagram is present), persists complete proofs to `validation_gate_logs`, and
  * transitions `auto_validated -> published` (first moving `draft`/`repairing` ->
  * `auto_validated` if needed).

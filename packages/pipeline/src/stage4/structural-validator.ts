@@ -470,6 +470,161 @@ function balanceTrivialLeftWithoutRight(text: string): string {
   return applyTextEdits(text, edits);
 }
 
+function readBalancedBracedSegment(
+  text: string,
+  startIdx: number,
+): { inner: string; nextIdx: number } | null {
+  let idx = startIdx;
+  while (idx < text.length && /\s/.test(text[idx]!)) {
+    idx += 1;
+  }
+  if (text[idx] !== '{') {
+    return null;
+  }
+  let depth = 1;
+  let cursor = idx + 1;
+  while (cursor < text.length && depth > 0) {
+    const ch = text[cursor]!;
+    if (ch === '\\') {
+      cursor += 2;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          inner: text.slice(idx + 1, cursor),
+          nextIdx: cursor + 1,
+        };
+      }
+    }
+    cursor += 1;
+  }
+  return null;
+}
+
+function hasClosingInlineDollarAhead(text: string, startIdx: number): boolean {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '$') {
+      if (text[i + 1] === '$') {
+        return false;
+      }
+      return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/**
+ * Converts bare text-mode LaTeX formatting commands (`\textit{...}` -> `*...*`,
+ * `\textbf{...}` -> `**...**`) strictly OUTSIDE math delimiters (`$...$`, `$$...$$`,
+ * `\(...\)`, `\[...\]`) while leaving math-mode formatting intact.
+ */
+export function sanitizeBareTextModeLatex(text: string): string {
+  if (!text.includes('\\textit') && !text.includes('\\textbf')) {
+    return text;
+  }
+
+  let out = '';
+  let i = 0;
+  let mathMode: null | 'inline_dollar' | 'display_dollar' | 'paren_math' | 'bracket_math' = null;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+
+    if (ch === '\\') {
+      const next = text[i + 1];
+      if (next === undefined) {
+        out += ch;
+        i += 1;
+        continue;
+      }
+
+      if (!/[A-Za-z]/.test(next)) {
+        if (mathMode === null) {
+          if (next === '(') {
+            mathMode = 'paren_math';
+          } else if (next === '[') {
+            mathMode = 'bracket_math';
+          }
+        } else if (
+          (mathMode === 'paren_math' && next === ')') ||
+          (mathMode === 'bracket_math' && next === ']')
+        ) {
+          mathMode = null;
+        }
+        out += text.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+
+      const { name, nextIdx } = readCommandName(text, i + 1);
+      if (mathMode === null && (name === 'textit' || name === 'textbf')) {
+        const arg = readBalancedBracedSegment(text, nextIdx);
+        if (arg) {
+          const sanitizedInner = sanitizeBareTextModeLatex(arg.inner);
+          const leading = /^\s*/.exec(sanitizedInner)?.[0] ?? '';
+          const trailing = /\s*$/.exec(sanitizedInner)?.[0] ?? '';
+          const core = sanitizedInner.slice(
+            leading.length,
+            sanitizedInner.length - trailing.length,
+          );
+          const marker = name === 'textbf' ? '**' : '*';
+          out += core.length > 0 ? `${leading}${marker}${core}${marker}${trailing}` : sanitizedInner;
+          i = arg.nextIdx;
+          continue;
+        }
+      }
+
+      out += text.slice(i, nextIdx);
+      i = nextIdx;
+      continue;
+    }
+
+    if (ch === '$') {
+      const isDouble = text[i + 1] === '$';
+      if (mathMode === null) {
+        if (isDouble && hasClosingDoubleDollarAhead(text, i + 2)) {
+          mathMode = 'display_dollar';
+          out += '$$';
+          i += 2;
+          continue;
+        }
+        if (!isDouble && hasClosingInlineDollarAhead(text, i + 1)) {
+          mathMode = 'inline_dollar';
+          out += '$';
+          i += 1;
+          continue;
+        }
+      } else if (mathMode === 'display_dollar' && isDouble) {
+        mathMode = null;
+        out += '$$';
+        i += 2;
+        continue;
+      } else if (mathMode === 'inline_dollar' && !isDouble) {
+        mathMode = null;
+        out += '$';
+        i += 1;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 /**
  * Lightweight deterministic LaTeX delimiter normalizer run before structural
  * validation and on newly wrapped/repaired drafts:
@@ -477,10 +632,12 @@ function balanceTrivialLeftWithoutRight(text: string): string {
  * - Balances trivial `\left` without `\right` issues by upgrading a matching
  *   plain closing delimiter (`)`, `]`, `\}`, `\rangle`) to `\right...` or
  *   inserting `\right.` before the enclosing block closer / end of field.
+ * - Converts bare text-mode `\textit{...}` / `\textbf{...}` outside math mode.
  */
 export function normalizeLatexDelimiters(text: string): string {
   const withoutStrayDisplayDollars = stripStrayInlineDollarsInDisplayBlocks(text);
-  return balanceTrivialLeftWithoutRight(withoutStrayDisplayDollars);
+  const balanced = balanceTrivialLeftWithoutRight(withoutStrayDisplayDollars);
+  return sanitizeBareTextModeLatex(balanced);
 }
 
 /**

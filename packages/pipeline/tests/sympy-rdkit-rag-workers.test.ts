@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
   runRdkitSandbox,
@@ -5,17 +6,43 @@ import {
   type RdkitSandboxExecutionResult,
   type SympySandboxExecutionResult,
 } from '@jeelab/sandbox-orchestrator';
+import { PIPELINE_QUEUE_NAMES, type PipelineQueueMap } from '../src/config/queues.js';
 import { QuestionCostTracker } from '../src/llm/cost-tracker.js';
-import type { GenerateRagQuestionInput, WrapProseInput } from '../src/llm/provider.js';
+import type {
+  GenerateModelInput,
+  GenerateRagQuestionInput,
+  InorganicFactCheckInput,
+  VerificationModelSpec,
+  WrapProseInput,
+} from '../src/llm/provider.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
-import { RagFactCheckError, runRagFactWorker } from '../src/stage2/rag-fact-worker.js';
-import { RdkitVerificationError, runRdkitWorker } from '../src/stage2/rdkit-worker.js';
+import { createInMemoryIdeationDataSource } from '../src/stage1/atomic-concept-sampler.js';
+import {
+  RagFactCheckError,
+  runRagFactWorker,
+  verifyRagDraftFacts,
+} from '../src/stage2/rag-fact-worker.js';
+import {
+  RdkitVerificationError,
+  buildRdkitSandboxInputFromPayload,
+  runRdkitWorker,
+} from '../src/stage2/rdkit-worker.js';
 import {
   SympyVerificationError,
   normalizeSympyOptionsForSandbox,
   runSympyWorker,
 } from '../src/stage2/sympy-worker.js';
-import { createMockIdeationComposition, createMockQuestionDraft } from './helpers/mock-factories.js';
+import { createInMemorySimilarityDataSource } from '../src/stage4/similarity-gate.js';
+import { createInMemoryBatchRepository } from '../src/stage5/batch-circuit-breaker.js';
+import {
+  createInMemoryPipelineQuestionStore,
+  createPipelineJobHandlers,
+} from '../src/workers/job-handlers.js';
+import {
+  createMockIdeationComposition,
+  createMockInorganicChunks,
+  createMockQuestionDraft,
+} from './helpers/mock-factories.js';
 
 describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', () => {
   describe('sympyWorker (Rules 2 & 4 — Sandbox First Before Prose Wrapping)', () => {
@@ -740,7 +767,7 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
   });
 
   describe('ragFactWorker (Inorganic Chemistry — No Python Sandbox + Fact-Check Judge)', () => {
-    it('bypasses Python sandboxes, grounds synthesis in NCERT/JD_Lee chunks, and logs grounded proof', async () => {
+    it('bypasses Python sandboxes, grounds synthesis in NCERT chunks, and logs grounded proof', async () => {
       const composition = createMockIdeationComposition({
         sub_branch: 'inorganic_chem',
         chapter: 'Coordination Compounds',
@@ -759,16 +786,201 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
       expect(result.usedPythonSandbox).toBe(false);
       expect(result.factCheck.passed).toBe(true);
       expect(result.groundedChunks).toHaveLength(2);
+      expect(result.groundedChunks.every((c) => c.source === 'NCERT')).toBe(true);
       expect(result.gateLog.gate_name).toBe('subject_verifier');
       expect(result.gateLog.passed).toBe(true);
       expect(result.draft.verification_output.grounded).toBe(true);
       expect(tracker.getEntries()).toHaveLength(2);
     });
 
+    it('excludes non-NCERT (JD_Lee) chunks before generateRagQuestion and fact-check verification', async () => {
+      const ncertChunks = createMockInorganicChunks('Chemical Bonding & Molecular Structure');
+      const jdLeeChunk = {
+        id: randomUUID(),
+        chapter: 'Chemical Bonding & Molecular Structure',
+        source: 'JD_Lee' as const,
+        fact_text: 'Bent rule states more electronegative substituents prefer orbitals with less s-character.',
+      };
+      const composition = createMockIdeationComposition({
+        sub_branch: 'inorganic_chem',
+        chapter: 'Chemical Bonding & Molecular Structure',
+        question_type: 'multi_correct',
+        inorganic_chunks: [ncertChunks[0]!, jdLeeChunk, ncertChunks[1]!],
+      });
+
+      const capturedGenChunks: GenerateRagQuestionInput[] = [];
+      const capturedJudgeChunks: InorganicFactCheckInput[] = [];
+      const baseProviders = createMockProviders();
+      const providers = {
+        ...baseProviders,
+        generator: {
+          ...baseProviders.generator,
+          generateRagQuestion: vi.fn(async (input: GenerateRagQuestionInput, ctx) => {
+            capturedGenChunks.push(input);
+            return baseProviders.generator.generateRagQuestion(input, ctx);
+          }),
+        },
+        judge: {
+          ...baseProviders.judge,
+          verifyInorganicFacts: vi.fn(async (input: InorganicFactCheckInput, ctx) => {
+            capturedJudgeChunks.push(input);
+            return baseProviders.judge.verifyInorganicFacts(input, ctx);
+          }),
+        },
+      };
+
+      const result = await runRagFactWorker({
+        composition,
+        providers,
+      });
+
+      expect(capturedGenChunks).toHaveLength(1);
+      expect(capturedGenChunks[0]!.composition.inorganic_chunks.map((c) => c.id)).toEqual([
+        ncertChunks[0]!.id,
+        ncertChunks[1]!.id,
+      ]);
+      expect(
+        capturedGenChunks[0]!.composition.inorganic_chunks.every((c) => c.source === 'NCERT'),
+      ).toBe(true);
+
+      expect(capturedJudgeChunks).toHaveLength(1);
+      expect(capturedJudgeChunks[0]!.composition.inorganic_chunks.map((c) => c.id)).toEqual([
+        ncertChunks[0]!.id,
+        ncertChunks[1]!.id,
+      ]);
+      expect(result.groundedChunks.map((c) => c.id)).toEqual([
+        ncertChunks[0]!.id,
+        ncertChunks[1]!.id,
+      ]);
+      expect(result.draft.verification_output.sources).toEqual(['NCERT']);
+
+      // Direct verification via verifyRagDraftFacts must reject citing the stripped JD_Lee chunk ID
+      await expect(
+        verifyRagDraftFacts({
+          composition,
+          draft: result.draft,
+          providers: createMockProviders({
+            verifyInorganicFacts: () => ({
+              passed: true,
+              grounded_chunk_ids: [ncertChunks[0]!.id, jdLeeChunk.id],
+              hallucinated_claims: [],
+              rationale: 'Attempted to cite filtered JD_Lee chunk.',
+            }),
+          }),
+        }),
+      ).rejects.toThrow(/unretrieved chunk IDs/i);
+
+      // Generation job handler must also strip JD_Lee chunks before generateRagQuestion and forward NCERT-only state
+      const generationSpy = vi.fn(async (input: GenerateRagQuestionInput, ctx) =>
+        baseProviders.generator.generateRagQuestion(input, ctx),
+      );
+      const addedVerificationJobs: unknown[] = [];
+      const queues = Object.fromEntries(
+        PIPELINE_QUEUE_NAMES.map((stage) => [
+          stage,
+          {
+            name: stage,
+            add: vi.fn(async (_name: string, payload: unknown) => {
+              if (stage === 'verification') {
+                addedVerificationJobs.push(payload);
+              }
+              return { id: `${stage}-${randomUUID()}` };
+            }),
+            pause: vi.fn(async () => undefined),
+            getWaiting: vi.fn(async () => []),
+            getDelayed: vi.fn(async () => []),
+          },
+        ]),
+      ) as unknown as PipelineQueueMap;
+      const batchRepo = createInMemoryBatchRepository();
+      await batchRepo.createBatch({
+        id: composition.batchId,
+        enqueued: 1,
+        maxCostUsd: 2,
+      });
+      const questionStore = createInMemoryPipelineQuestionStore();
+      await questionStore.ensureDraftQuestion({
+        questionId: composition.questionId,
+        batchId: composition.batchId,
+        composition,
+      });
+      const handlers = createPipelineJobHandlers({
+        queues,
+        providers: {
+          ...baseProviders,
+          generator: {
+            ...baseProviders.generator,
+            generateRagQuestion: generationSpy,
+          },
+        },
+        ideationDataSource: createInMemoryIdeationDataSource({
+          concepts: composition.selected_concepts,
+          blueprints: [composition.blueprint],
+          inorganicChunks: composition.inorganic_chunks,
+        }),
+        similarityDataSource: createInMemorySimilarityDataSource({
+          pyqEmbeddings: [],
+          publishedQuestions: [],
+        }),
+        batchRepository: batchRepo,
+        questionStore,
+      });
+
+      await handlers.generation!({
+        data: {
+          batchId: composition.batchId,
+          questionId: composition.questionId,
+          stage: 'generation',
+          sub_branch: 'inorganic_chem',
+          question_type: composition.question_type,
+          chapter: composition.chapter,
+          repairAttempt: 0,
+          data: {
+            composition,
+            currentStatus: 'draft',
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.generation>>[0]);
+
+      expect(generationSpy).toHaveBeenCalledTimes(1);
+      const genCallArg = generationSpy.mock.calls[0]![0];
+      expect(genCallArg.composition.inorganic_chunks.map((c) => c.id)).toEqual([
+        ncertChunks[0]!.id,
+        ncertChunks[1]!.id,
+      ]);
+      expect(addedVerificationJobs).toHaveLength(1);
+      const forwardedComp = (
+        addedVerificationJobs[0] as { data: { composition: { inorganic_chunks: Array<{ source: string }> } } }
+      ).data.composition;
+      expect(forwardedComp.inorganic_chunks.every((c) => c.source === 'NCERT')).toBe(true);
+
+      // Rejects cleanly before calling generateRagQuestion if filtering JD_Lee leaves < 2 NCERT chunks
+      const insufficientNcertComp = createMockIdeationComposition({
+        sub_branch: 'inorganic_chem',
+        chapter: 'Chemical Bonding & Molecular Structure',
+        question_type: 'multi_correct',
+        inorganic_chunks: [ncertChunks[0]!, jdLeeChunk],
+      });
+      const neverCalledGenSpy = vi.fn(baseProviders.generator.generateRagQuestion);
+      await expect(
+        runRagFactWorker({
+          composition: insufficientNcertComp,
+          providers: {
+            ...baseProviders,
+            generator: {
+              ...baseProviders.generator,
+              generateRagQuestion: neverCalledGenSpy,
+            },
+          },
+        }),
+      ).rejects.toThrow(RagFactCheckError);
+      expect(neverCalledGenSpy).not.toHaveBeenCalled();
+    });
+
     it('rejects hallucinated inorganic claims or unretrieved chunk citations via Fact-Check Judge', async () => {
       const composition = createMockIdeationComposition({
         sub_branch: 'inorganic_chem',
-        chapter: 'p-Block Elements',
+        chapter: 'p-Block Elements (Groups 13-14)',
         question_type: 'multi_correct',
       });
 
@@ -930,6 +1142,582 @@ describe('Task 3.5: Stage 2 Workers (sympyWorker, rdkitWorker, ragFactWorker)', 
       expect(capturedRagInputs).toHaveLength(1);
       expect(capturedRagInputs[0]!.targetCorrectKeys!.length).toBeGreaterThanOrEqual(1);
       expect(capturedRagInputs[0]!.targetCorrectKeys!.length).toBeLessThanOrEqual(4);
+    });
+
+    it('locks sympyWorker wrapVerifiedProblemProse option key 1-to-1 to SymPy correct_keys, preserves options in verification_output, and omits empty rdkit steps safely', async () => {
+      const compMatch = createMockIdeationComposition({
+        sub_branch: 'physical_chem',
+        chapter: 'Solid State',
+        question_type: 'match_list',
+      });
+      const symSandboxOut: SympySandboxExecutionResult = {
+        ok: true,
+        status: 'passed',
+        question_type: 'match_list',
+        stdout: '',
+        stderr: '',
+        duration_ms: 5,
+        diagram_svg: null,
+        distractors_verified: true,
+        constants_verified: true,
+        tolerance_verified: true,
+        sanity_verified: true,
+        declared_constants: {},
+        numerical_tolerance: null,
+        correct_keys: ['A'],
+        options: {
+          A: { expr: '(4, 3, 1, 2)', srepr: 'Tuple(Integer(4), Integer(3), Integer(1), Integer(2))' },
+          B: { expr: '(2, 1, 4, 3)', srepr: 'Tuple(Integer(2), Integer(1), Integer(4), Integer(3))' },
+          C: { expr: '(3, 4, 1, 2)', srepr: 'Tuple(Integer(3), Integer(4), Integer(1), Integer(2))' },
+          D: { expr: '(1, 2, 3, 4)', srepr: 'Tuple(Integer(1), Integer(2), Integer(3), Integer(4))' },
+        },
+        containerName: 'jeelab-sympy-lock-mock',
+        image: 'jeelab-sympy-sandbox',
+        exitCode: 0,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 8,
+      };
+
+      const matchModelSpec = {
+        verification_route: 'sympy' as const,
+        question_type: 'match_list' as const,
+        sub_branch: 'physical_chem' as const,
+        chapter: 'Solid State',
+        verification_script: 'import sympy as sp\nRESULT = {"correct_answer": "A"}',
+        declared_constants: {},
+        numerical_tolerance: null,
+        expected_sanity_checks: [],
+        correct_answer_preview: 'A',
+        options_preview: {
+          A: '(4, 3, 1, 2)',
+          B: '(2, 1, 4, 3)',
+          C: '(3, 4, 1, 2)',
+          D: '(1, 2, 3, 4)',
+        },
+        modeling_notes: 'Locked A match_list spec.',
+      };
+      const matchOptions = {
+        list_i: [
+          { key: 'P', text: 'SC' },
+          { key: 'Q', text: 'BCC' },
+        ],
+        list_ii: [
+          { key: '1', text: 'CN 6' },
+          { key: '2', text: 'CN 8' },
+        ],
+        choices: [
+          { key: 'A', text: 'P->4, Q->3, R->1, S->2' },
+          { key: 'B', text: 'P->2, Q->1, R->4, S->3', misconception: 'Swapped' },
+        ],
+      };
+
+      const capturedLayouts: Array<string | undefined> = [];
+      const alignedProviders = createMockProviders({
+        generateVerificationModel: () => matchModelSpec,
+        wrapVerifiedProblemProse: (input) => {
+          capturedLayouts.push(input.targetCorrectKey);
+          return createMockQuestionDraft({
+            batch_id: compMatch.batchId,
+            subject: 'Chemistry',
+            sub_branch: 'physical_chem',
+            chapter: 'Solid State',
+            question_type: 'match_list',
+            declared_constants: {},
+            options: matchOptions,
+            correct_answer: input.targetCorrectKey ?? 'A',
+            verification_output: { status: 'passed' },
+          });
+        },
+      });
+
+      const okRes = await runSympyWorker({
+        composition: compMatch,
+        providers: alignedProviders,
+        runSympySandbox: vi.fn(async () => symSandboxOut),
+      });
+      expect(capturedLayouts).toEqual(['A']);
+      expect(okRes.draft.correct_answer).toBe('A');
+      expect(okRes.draft.verification_output.correct_keys).toEqual(['A']);
+      expect(okRes.draft.verification_output.options).toEqual(symSandboxOut.options);
+
+      // Re-lettering prose correct_answer away from SymPy-verified key fails fast in stage2_prose_consistency
+      const mismatchedProviders = createMockProviders({
+        generateVerificationModel: () => matchModelSpec,
+        wrapVerifiedProblemProse: () =>
+          createMockQuestionDraft({
+            batch_id: compMatch.batchId,
+            subject: 'Chemistry',
+            sub_branch: 'physical_chem',
+            chapter: 'Solid State',
+            question_type: 'match_list',
+            declared_constants: {},
+            options: matchOptions,
+            correct_answer: 'B',
+          }),
+      });
+      await expect(
+        runSympyWorker({
+          composition: compMatch,
+          providers: mismatchedProviders,
+          runSympySandbox: vi.fn(async () => symSandboxOut),
+        }),
+      ).rejects.toThrow(/re-lettered correct_answer to "B" instead of SymPy-verified option key "A"/i);
+
+      // RDKit buildRdkitSandboxInputFromPayload omits empty steps=[] when reaction_smarts is present,
+      // and throws ValidationError when steps=[] has no reaction_smarts fallback.
+      const withReactionSmarts = buildRdkitSandboxInputFromPayload('single_choice', {
+        smiles: 'CC=O',
+        stem_smiles: ['CC=O'],
+        reaction_smarts: '[C:1]=[O:2]>>[C:1][O:2]',
+        steps: [],
+        render_svg: true,
+      });
+      expect('steps' in withReactionSmarts).toBe(false);
+      expect(withReactionSmarts.reaction_smarts).toBe('[C:1]=[O:2]>>[C:1][O:2]');
+
+      expect(() =>
+        buildRdkitSandboxInputFromPayload('single_choice', {
+          smiles: 'CC=O',
+          stem_smiles: ['CC=O'],
+          steps: [],
+          render_svg: true,
+        }),
+      ).toThrow(RdkitVerificationError);
+    });
+
+    it('fetches 8 recent published stems in Stage 1 ideation and injects them into Stage 2 generation handlers (with direct Stage 2 fallback)', async () => {
+      const baseComp = createMockIdeationComposition({
+        sub_branch: 'physics',
+        chapter: 'Rotational Motion',
+        question_type: 'numerical',
+      });
+      const publishedFixtures = Array.from({ length: 10 }, (_, idx) => ({
+        sub_branch: 'physics',
+        chapter: 'Rotational Motion',
+        status: 'published',
+        statement: `Published Ring Scenario ${idx + 1}: ${'z'.repeat(210)}`,
+        updated_at: new Date(Date.UTC(2026, 11, 1 + idx)).toISOString(),
+      }));
+      publishedFixtures.push({
+        sub_branch: 'physics',
+        chapter: 'Rotational Motion',
+        status: 'quarantined',
+        statement: 'Quarantined Scenario must never appear',
+        updated_at: '2026-12-20T00:00:00Z',
+      });
+
+      const ideationDataSource = createInMemoryIdeationDataSource({
+        concepts: [
+          ...baseComp.selected_concepts,
+          ...(baseComp.apparatus_or_object ? [baseComp.apparatus_or_object] : []),
+        ],
+        blueprints: [baseComp.blueprint],
+        publishedQuestions: publishedFixtures,
+      });
+
+      const baseProviders = createMockProviders();
+      const capturedModelInputs: GenerateModelInput[] = [];
+      const capturedRagInputs: GenerateRagQuestionInput[] = [];
+      const enqueuedGenerationPayloads: Array<Record<string, unknown>> = [];
+
+      const queues = Object.fromEntries(
+        PIPELINE_QUEUE_NAMES.map((stage) => [
+          stage,
+          {
+            name: stage,
+            add: vi.fn(async (_name: string, payload: Record<string, unknown>) => {
+              if (stage === 'generation') {
+                enqueuedGenerationPayloads.push(payload);
+              }
+              return { id: `${stage}-${randomUUID()}` };
+            }),
+            pause: vi.fn(async () => undefined),
+            getWaiting: vi.fn(async () => []),
+            getDelayed: vi.fn(async () => []),
+          },
+        ]),
+      ) as unknown as PipelineQueueMap;
+
+      const batchRepo = createInMemoryBatchRepository();
+      await batchRepo.createBatch({
+        id: baseComp.batchId,
+        enqueued: 2,
+        maxCostUsd: 5,
+      });
+      const questionStore = createInMemoryPipelineQuestionStore();
+
+      const handlers = createPipelineJobHandlers({
+        queues,
+        providers: {
+          ...baseProviders,
+          generator: {
+            ...baseProviders.generator,
+            generateVerificationModel: vi.fn(async (input: GenerateModelInput, ctx) => {
+              capturedModelInputs.push(input);
+              return baseProviders.generator.generateVerificationModel(input, ctx);
+            }),
+            generateRagQuestion: vi.fn(async (input: GenerateRagQuestionInput, ctx) => {
+              capturedRagInputs.push(input);
+              return baseProviders.generator.generateRagQuestion(input, ctx);
+            }),
+          },
+        },
+        ideationDataSource,
+        similarityDataSource: createInMemorySimilarityDataSource({
+          pyqEmbeddings: [],
+          publishedQuestions: [],
+        }),
+        batchRepository: batchRepo,
+        questionStore,
+      });
+
+      // 1. Stage 1 ideation fetches 8 most recent published stems and forwards them to generation
+      await handlers.ideation!({
+        data: {
+          batchId: baseComp.batchId,
+          questionId: baseComp.questionId,
+          stage: 'ideation',
+          sub_branch: 'physics',
+          question_type: 'numerical',
+          chapter: 'Rotational Motion',
+          repairAttempt: 0,
+          data: {},
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.ideation>>[0]);
+
+      expect(enqueuedGenerationPayloads).toHaveLength(1);
+      const genPayload = enqueuedGenerationPayloads[0]!;
+      const genState = genPayload.data as { recentPublishedStems?: string[] };
+      expect(genState.recentPublishedStems).toHaveLength(8);
+      expect(genState.recentPublishedStems![0]).toMatch(/^Published Ring Scenario 10:/);
+      expect(genState.recentPublishedStems![7]).toMatch(/^Published Ring Scenario 3:/);
+      expect(genState.recentPublishedStems!.every((s) => s.length <= 200)).toBe(true);
+      expect(
+        genState.recentPublishedStems!.some((s) => s.includes('Quarantined Scenario')),
+      ).toBe(false);
+
+      // 2. Stage 2 generation receives state.recentPublishedStems and passes it to generateVerificationModel
+      await handlers.generation!({
+        data: genPayload,
+      } as unknown as Parameters<NonNullable<typeof handlers.generation>>[0]);
+
+      expect(capturedModelInputs).toHaveLength(1);
+      expect(capturedModelInputs[0]!.recentPublishedStems).toEqual(genState.recentPublishedStems);
+
+      // 3. Direct Stage 2 generation fallback (without ideation state.recentPublishedStems) also fetches stems
+      await handlers.generation!({
+        data: {
+          batchId: baseComp.batchId,
+          questionId: randomUUID(),
+          stage: 'generation',
+          sub_branch: 'physics',
+          question_type: 'numerical',
+          chapter: 'Rotational Motion',
+          repairAttempt: 0,
+          data: {
+            composition: baseComp,
+            currentStatus: 'draft',
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.generation>>[0]);
+
+      expect(capturedModelInputs).toHaveLength(2);
+      expect(capturedModelInputs[1]!.recentPublishedStems).toEqual(genState.recentPublishedStems);
+
+      // 4. Inorganic RAG generation also receives recentPublishedStems when published questions exist
+      const inorgComp = createMockIdeationComposition({
+        batchId: baseComp.batchId,
+        sub_branch: 'inorganic_chem',
+        chapter: 'Coordination Compounds',
+        question_type: 'multi_correct',
+      });
+      const ragDataSource = createInMemoryIdeationDataSource({
+        concepts: inorgComp.selected_concepts,
+        blueprints: [inorgComp.blueprint],
+        inorganicChunks: inorgComp.inorganic_chunks,
+        publishedQuestions: [
+          {
+            sub_branch: 'inorganic_chem',
+            chapter: 'Coordination Compounds',
+            status: 'published',
+            statement: 'Identify magnetic behavior of [Fe(CN)6]3- vs [FeF6]3-.',
+          },
+        ],
+      });
+      const ragHandlers = createPipelineJobHandlers({
+        queues,
+        providers: {
+          ...baseProviders,
+          generator: {
+            ...baseProviders.generator,
+            generateRagQuestion: vi.fn(async (input: GenerateRagQuestionInput, ctx) => {
+              capturedRagInputs.push(input);
+              return baseProviders.generator.generateRagQuestion(input, ctx);
+            }),
+          },
+        },
+        ideationDataSource: ragDataSource,
+        similarityDataSource: createInMemorySimilarityDataSource({
+          pyqEmbeddings: [],
+          publishedQuestions: [],
+        }),
+        batchRepository: batchRepo,
+        questionStore,
+      });
+
+      await ragHandlers.generation!({
+        data: {
+          batchId: inorgComp.batchId,
+          questionId: inorgComp.questionId,
+          stage: 'generation',
+          sub_branch: 'inorganic_chem',
+          question_type: 'multi_correct',
+          chapter: 'Coordination Compounds',
+          repairAttempt: 0,
+          data: {
+            composition: inorgComp,
+            currentStatus: 'draft',
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof ragHandlers.generation>>[0]);
+
+      expect(capturedRagInputs).toHaveLength(1);
+      expect(capturedRagInputs[0]!.recentPublishedStems).toEqual([
+        'Identify magnetic behavior of [Fe(CN)6]3- vs [FeF6]3-.',
+      ]);
+    });
+
+    it('enforces paragraph verification_output.correct_keys lock in Stage 2 verification handler before persisting', async () => {
+      const paraComp = createMockIdeationComposition({
+        sub_branch: 'physics',
+        chapter: 'Electrostatics',
+        question_type: 'paragraph',
+      });
+      const verifiedKeys = { q1: 'B', q2: 'D', q3: 'C' };
+      const paraModelSpec: VerificationModelSpec = {
+        verification_route: 'sympy',
+        question_type: 'paragraph',
+        sub_branch: 'physics',
+        chapter: paraComp.chapter,
+        verification_script: 'import sympy as sp\nRESULT = {"correct_keys": {"q1": "B", "q2": "D", "q3": "C"}}',
+        declared_constants: { g: 10 },
+        numerical_tolerance: null,
+        expected_sanity_checks: ['finite'],
+        correct_answer_preview: verifiedKeys,
+        options_preview: {
+          stem: 'Paragraph context.',
+          sub_questions: [
+            { id: 'q1', question_type: 'single_choice' },
+            { id: 'q2', question_type: 'single_choice' },
+            { id: 'q3', question_type: 'single_choice' },
+          ],
+        },
+        modeling_notes: 'Paragraph key lock handler test.',
+      };
+
+      const paraSandboxOut: SympySandboxExecutionResult = {
+        ok: true,
+        status: 'passed',
+        question_type: 'paragraph',
+        stdout: 'ok',
+        stderr: '',
+        duration_ms: 10,
+        diagram_svg: null,
+        distractors_verified: true,
+        constants_verified: true,
+        tolerance_verified: true,
+        sanity_verified: true,
+        declared_constants: { g: 10 },
+        numerical_tolerance: null,
+        correct_keys: verifiedKeys,
+        correct_answer: { expr: JSON.stringify(verifiedKeys), srepr: 'Dict()', numeric: null },
+        options: null,
+        sanity_checks: [],
+        containerName: 'sympy-mock',
+        image: 'jeelab-sympy-sandbox',
+        exitCode: 0,
+        timedOut: false,
+        oomKilled: false,
+        orchestratorDurationMs: 12,
+      };
+
+      const makeParaDraft = (correctAnswer: Record<string, string>) =>
+        createMockQuestionDraft({
+          batch_id: paraComp.batchId,
+          sub_branch: 'physics',
+          subject: 'Physics',
+          chapter: paraComp.chapter,
+          question_type: 'paragraph',
+          options: {
+            stem: 'Consider an isolated conducting shell.',
+            sub_questions: [
+              {
+                id: 'q1',
+                prompt: 'Q1 prompt',
+                question_type: 'single_choice',
+                options: [
+                  { key: 'A', text: 'Wrong' },
+                  { key: 'B', text: 'Right' },
+                ],
+              },
+              {
+                id: 'q2',
+                prompt: 'Q2 prompt',
+                question_type: 'single_choice',
+                options: [
+                  { key: 'C', text: 'Wrong' },
+                  { key: 'D', text: 'Right' },
+                ],
+              },
+              {
+                id: 'q3',
+                prompt: 'Q3 prompt',
+                question_type: 'single_choice',
+                options: [
+                  { key: 'A', text: 'Wrong' },
+                  { key: 'C', text: 'Right' },
+                ],
+              },
+            ],
+          },
+          correct_answer: correctAnswer,
+          verification_output: { ok: true, correct_keys: verifiedKeys },
+        });
+
+      const baseProviders = createMockProviders();
+      const capturedTargetSubKeys: Array<Record<string, string> | undefined> = [];
+      let returnMismatched = true;
+
+      const enqueuedRepairJobs: Array<Record<string, unknown>> = [];
+      const enqueuedDiagramJobs: Array<Record<string, unknown>> = [];
+      const queues = Object.fromEntries(
+        PIPELINE_QUEUE_NAMES.map((stage) => [
+          stage,
+          {
+            name: stage,
+            add: vi.fn(async (_name: string, payload: Record<string, unknown>) => {
+              if (stage === 'repair') {
+                enqueuedRepairJobs.push(payload);
+              }
+              if (stage === 'diagram') {
+                enqueuedDiagramJobs.push(payload);
+              }
+              return { id: `${stage}-${randomUUID()}` };
+            }),
+            pause: vi.fn(async () => undefined),
+            getWaiting: vi.fn(async () => []),
+            getDelayed: vi.fn(async () => []),
+          },
+        ]),
+      ) as unknown as PipelineQueueMap;
+
+      const batchRepo = createInMemoryBatchRepository();
+      await batchRepo.createBatch({
+        id: paraComp.batchId,
+        enqueued: 2,
+        maxCostUsd: 5,
+      });
+
+      const baseStore = createInMemoryPipelineQuestionStore();
+      const updateSnapshotSpy = vi.fn(baseStore.updateDraftSnapshot);
+      const questionStore = {
+        ...baseStore,
+        updateDraftSnapshot: updateSnapshotSpy,
+      };
+
+      const handlers = createPipelineJobHandlers({
+        queues,
+        providers: {
+          ...baseProviders,
+          generator: {
+            ...baseProviders.generator,
+            wrapVerifiedProblemProse: vi.fn(async (input: WrapProseInput, ctx) => {
+              capturedTargetSubKeys.push(input.targetSubQuestionKeys);
+              const draft = returnMismatched
+                ? makeParaDraft({ q1: 'A', q2: 'D', q3: 'C' })
+                : makeParaDraft(verifiedKeys);
+              return {
+                data: draft,
+                meta: {
+                  model: 'gemini-2.5-pro',
+                  role: 'generator' as const,
+                  stage: ctx?.stage ?? 'stage2_prose_wrap',
+                  latencyMs: 1,
+                  usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+                  estimatedCostUsd: 0.001,
+                },
+              };
+            }),
+          },
+        },
+        ideationDataSource: createInMemoryIdeationDataSource({
+          concepts: paraComp.selected_concepts,
+          blueprints: [paraComp.blueprint],
+        }),
+        similarityDataSource: createInMemorySimilarityDataSource({
+          pyqEmbeddings: [],
+          publishedQuestions: [],
+        }),
+        batchRepository: batchRepo,
+        questionStore,
+        sandboxExecutors: {
+          runSympySandbox: vi.fn(async () => paraSandboxOut),
+        },
+      });
+
+      // 1. Mismatched paragraph draft must NOT be persisted; must route to repair with stage2_prose_consistency
+      const mismatchRes = await handlers.verification!({
+        data: {
+          batchId: paraComp.batchId,
+          questionId: paraComp.questionId,
+          stage: 'verification',
+          sub_branch: 'physics',
+          question_type: 'paragraph',
+          chapter: paraComp.chapter,
+          repairAttempt: 0,
+          data: {
+            composition: paraComp,
+            modelSpec: paraModelSpec,
+            currentStatus: 'draft',
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.verification>>[0]);
+
+      expect(mismatchRes).toEqual({ stage: 'verification', routedToRepair: true });
+      expect(capturedTargetSubKeys[0]).toEqual(verifiedKeys);
+      expect(updateSnapshotSpy).not.toHaveBeenCalled();
+      expect(enqueuedRepairJobs).toHaveLength(1);
+      const repairFeedback = (
+        enqueuedRepairJobs[0]!.data as { repairFeedback?: { failureStage: string; feedback: string } }
+      ).repairFeedback;
+      expect(repairFeedback?.failureStage).toBe('stage2_prose_consistency');
+      expect(repairFeedback?.feedback).toMatch(/mismatches SymPy-verified key/i);
+
+      // 2. Exact matching paragraph draft passes verification and persists
+      returnMismatched = false;
+      const okRes = await handlers.verification!({
+        data: {
+          batchId: paraComp.batchId,
+          questionId: paraComp.questionId,
+          stage: 'verification',
+          sub_branch: 'physics',
+          question_type: 'paragraph',
+          chapter: paraComp.chapter,
+          repairAttempt: 0,
+          data: {
+            composition: paraComp,
+            modelSpec: paraModelSpec,
+            currentStatus: 'draft',
+          },
+        },
+      } as unknown as Parameters<NonNullable<typeof handlers.verification>>[0]);
+
+      expect(okRes).toEqual({ stage: 'verification', route: 'sympy', passed: true });
+      expect(capturedTargetSubKeys[1]).toEqual(verifiedKeys);
+      expect(updateSnapshotSpy).toHaveBeenCalledTimes(1);
+      expect(updateSnapshotSpy.mock.calls[0]![0].draft.correct_answer).toEqual(verifiedKeys);
+      expect(enqueuedDiagramJobs).toHaveLength(1);
     });
   });
 });

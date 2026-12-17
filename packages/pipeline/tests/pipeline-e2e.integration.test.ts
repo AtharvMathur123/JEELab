@@ -489,7 +489,7 @@ describe('Task 3.10 (E2E): Full 5-Stage BullMQ Pipeline with Mocked Gemini + Rea
       for (const row of qRows.rows) {
         expect(row.status).toBe('published');
         expect(row.syllabus_verified).toBe(true);
-        expect(Number(row.pyq_similarity_score)).toBeLessThanOrEqual(0.78);
+        expect(Number(row.pyq_similarity_score)).toBeLessThanOrEqual(0.85);
         expect(row.total_tokens_used).toBeGreaterThan(0);
         expect(Number(row.estimated_cost_usd)).toBeGreaterThan(0);
         expect(row.embedding_dims).toBe(EMBEDDING_DIMENSIONS);

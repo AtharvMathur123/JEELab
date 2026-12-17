@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { QueueEvents } from 'bullmq';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   PIPELINE_QUEUE_NAMES,
   buildBullmqConnectionOptions,
@@ -100,7 +100,7 @@ describe('BullMQ queues, exponential backoff, and idempotent workers', () => {
     }
   });
 
-  it('generates deterministic, colon-free idempotent jobIds and classifies transient vs non-transient errors', () => {
+  it('generates deterministic, colon-free idempotent jobIds and classifies transient vs non-transient errors', async () => {
     const batchId = '20000001-0001-4000-8000-000000000001';
     const questionId = '10000001-0001-4000-8000-000000000001';
 
@@ -124,6 +124,24 @@ describe('BullMQ queues, exponential backoff, and idempotent workers', () => {
     expect(idRepair1).not.toBe(id1);
     expect(idRepair1).not.toBe(idRepair2);
 
+    // Enqueueing a repair job enforces attempts: 1 so BullMQ cannot run a second 3-attempt repair loop
+    const mockAdd = vi.fn(async (_name: string, _data: unknown, opts: Record<string, unknown>) => ({
+      id: String(opts.jobId),
+      opts,
+    }));
+    const repairEnqueueRes = (await enqueueStageJob(
+      { add: mockAdd } as never,
+      {
+        batchId,
+        questionId,
+        stage: 'repair',
+        sub_branch: 'physics',
+        repairAttempt: 1,
+        data: {},
+      },
+    )) as unknown as { opts: { attempts?: number } };
+    expect(repairEnqueueRes.opts.attempts).toBe(1);
+
     expect(computeExponentialBackoffMs(1, 1000)).toBe(1000);
     expect(computeExponentialBackoffMs(2, 1000)).toBe(2000);
     expect(computeExponentialBackoffMs(3, 1000)).toBe(4000);
@@ -132,6 +150,17 @@ describe('BullMQ queues, exponential backoff, and idempotent workers', () => {
     expect(isTransientError({ status: 429, message: 'RESOURCE_EXHAUSTED' })).toBe(true);
     expect(isTransientError({ statusCode: 503, message: 'Service Unavailable' })).toBe(true);
     expect(isTransientError({ code: 'ECONNRESET', message: 'socket hang up' })).toBe(true);
+    expect(isTransientError(new TypeError('fetch failed'))).toBe(true);
+    expect(
+      isTransientError(
+        new TypeError('fetch failed', {
+          cause: Object.assign(new Error('Headers Timeout Error'), {
+            code: 'UND_ERR_HEADERS_TIMEOUT',
+          }),
+        }),
+      ),
+    ).toBe(true);
+    expect(isTransientError({ code: 'UND_ERR_HEADERS_TIMEOUT' })).toBe(true);
     expect(isTransientError({ status: 400, retryable: false, message: 'Invalid schema' })).toBe(
       false,
     );
@@ -156,6 +185,9 @@ describe('BullMQ queues, exponential backoff, and idempotent workers', () => {
     });
     activePools.push(pool);
     await pool.ready();
+    expect(pool.workers.generation?.opts.concurrency).toBe(3);
+    expect(pool.workers.generation?.opts.lockDuration).toBe(240_000);
+    expect(pool.workers.generation?.opts.maxStalledCount).toBe(1);
 
     const queueEvents = new QueueEvents('generation', {
       connection: buildBullmqConnectionOptions(env.REDIS_URL),
@@ -225,6 +257,9 @@ describe('BullMQ queues, exponential backoff, and idempotent workers', () => {
     });
     activePools.push(pool);
     await pool.ready();
+    expect(pool.workers.validation?.opts.concurrency).toBe(3);
+    expect(pool.workers.validation?.opts.lockDuration).toBe(240_000);
+    expect(pool.workers.validation?.opts.maxStalledCount).toBe(1);
 
     const validationEvents = new QueueEvents('validation', {
       connection: buildBullmqConnectionOptions(env.REDIS_URL),

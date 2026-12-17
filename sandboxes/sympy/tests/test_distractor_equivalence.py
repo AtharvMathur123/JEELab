@@ -11,6 +11,7 @@ from runner import run_sandbox_job
 from validators import (
     DistractorEquivalenceError,
     ExpressionParseError,
+    _normalize_options,
     expressions_equivalent,
     to_sympy_expr,
     verify_distractors,
@@ -202,3 +203,147 @@ def test_runner_fails_hard_on_duplicate_distractors():
     res = run_sandbox_job({"script": script, "question_type": "single_choice"})
     assert res["ok"] is False
     assert res["error_type"] == "DistractorEquivalenceError"
+
+
+def test_normalize_options_handles_paragraph_subquestion_maps():
+    x = sp.Symbol("x")
+    sym_env: dict[str, sp.Basic] = {"x": x}
+    raw_paragraph_opts = {
+        "q1": {"A": "x + 1", "B": "2*x", "C": "3*x", "D": "4*x"},
+        "q2": {"A": "x + 1", "B": "x - 1", "C": "5*x", "D": "6*x"},
+    }
+
+    norm_typed = _normalize_options(raw_paragraph_opts, sym_env, question_type="paragraph")
+    assert set(norm_typed.keys()) == {
+        "q1.A",
+        "q1.B",
+        "q1.C",
+        "q1.D",
+        "q2.A",
+        "q2.B",
+        "q2.C",
+        "q2.D",
+    }
+    assert expressions_equivalent(norm_typed["q1.A"], x + 1)
+    assert expressions_equivalent(norm_typed["q2.B"], x - 1)
+
+    norm_untyped = _normalize_options(raw_paragraph_opts, sym_env)
+    assert norm_untyped == norm_typed
+
+    with pytest.raises(DistractorEquivalenceError, match="Option 'q1'"):
+        _normalize_options(raw_paragraph_opts, sym_env, question_type="single_choice")
+
+    with pytest.raises(DistractorEquivalenceError, match="empty"):
+        _normalize_options(
+            {"q1": {}, "q2": {"A": "1", "B": "2"}},
+            sym_env,
+            question_type="paragraph",
+        )
+
+
+def test_verify_distractors_validates_paragraph_subquestions_independently():
+    # Equal expressions across distinct sub-questions (q1.A == q2.A) are valid.
+    res = verify_distractors(
+        "paragraph",
+        {"q1": "A", "q2": "B", "q3": ["A", "C"]},
+        {
+            "q1": {"A": "1", "B": "2", "C": "3", "D": "4"},
+            "q2": {"A": "1", "B": "5", "C": "6", "D": "7"},
+            "q3": [
+                {"key": "A", "expr": "10"},
+                {"key": "B", "expr": "20"},
+                {"key": "C", "expr": "30"},
+                {"key": "D", "expr": "40"},
+            ],
+        },
+    )
+    assert res["correct_keys"] == {"q1": "A", "q2": "B", "q3": ["A", "C"]}
+
+    # Duplicate expressions *within* a single sub-question still fail.
+    with pytest.raises(DistractorEquivalenceError, match="Sub-question 'q2'"):
+        verify_distractors(
+            "paragraph",
+            {"q1": "A", "q2": "A"},
+            {
+                "q1": {"A": "1", "B": "2", "C": "3", "D": "4"},
+                "q2": {"A": "1/sqrt(2)", "B": "sqrt(2)/2", "C": "1", "D": "2"},
+            },
+        )
+
+    with pytest.raises(DistractorEquivalenceError, match="Missing correct_answer"):
+        verify_distractors(
+            "paragraph",
+            {"q1": "A"},
+            {
+                "q1": {"A": "1", "B": "2"},
+                "q2": {"A": "3", "B": "4"},
+            },
+        )
+
+
+def test_runner_accepts_paragraph_subquestion_options():
+    script = textwrap.dedent(
+        """
+        import sympy as sp
+
+        RESULT = {
+            "correct_answer": {"q1": "B", "q2": "A"},
+            "options": {
+                "q1": {
+                    "A": sp.Integer(2),
+                    "B": sp.Integer(4),
+                    "C": sp.Integer(6),
+                    "D": sp.Integer(8),
+                },
+                "q2": {
+                    "A": sp.Integer(4),
+                    "B": sp.Integer(9),
+                    "C": sp.Integer(12),
+                    "D": sp.Integer(16),
+                },
+            },
+        }
+        """
+    )
+    stdin_options = {
+        "q1": {"A": "2", "B": "4", "C": "6", "D": "8"},
+        "q2": {"A": "4", "B": "9", "C": "12", "D": "16"},
+    }
+    res = run_sandbox_job(
+        {
+            "script": script,
+            "question_type": "paragraph",
+            "options": stdin_options,
+            "correct_answer": {"q1": "B", "q2": "A"},
+        }
+    )
+    assert res["ok"] is True
+    assert res["distractors_verified"] is True
+    assert res["correct_keys"] == {"q1": "B", "q2": "A"}
+    assert res["correct_answer"] is None
+    assert set(res["options"].keys()) == {
+        "q1.A",
+        "q1.B",
+        "q1.C",
+        "q1.D",
+        "q2.A",
+        "q2.B",
+        "q2.C",
+        "q2.D",
+    }
+
+    mismatched_stdin = {
+        "q1": {"A": "2", "B": "99", "C": "6", "D": "8"},
+        "q2": {"A": "4", "B": "9", "C": "12", "D": "16"},
+    }
+    bad_res = run_sandbox_job(
+        {
+            "script": script,
+            "question_type": "paragraph",
+            "options": mismatched_stdin,
+            "correct_answer": {"q1": "B", "q2": "A"},
+        }
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["error_type"] == "ValidationError"
+

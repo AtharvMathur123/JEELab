@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import ast
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import sympy as sp
 from sympy.core.relational import Relational
+from sympy.logic.boolalg import BooleanFunction
 
 
 VALID_QUESTION_TYPES = frozenset(
@@ -39,15 +41,38 @@ UNAMBIGUOUS_PHYSICAL_CONSTANTS = frozenset(
         "eps_0",
         "mu_0",
         "R_inf",
-        "a_0",
         "atm",
         "stefan_boltzmann",
     }
 )
 
+_ATOMIC_QUANTUM_CHAPTER_RE = re.compile(
+    r"\b(?:atomic(?:\s+structure|\s+physics)?|modern\s+physics|quantum(?:\s+mechanics)?|bohr|dual\s+nature|structure\s+of\s+atom|hydrogen\s+spectrum)\b",
+    re.IGNORECASE,
+)
+_ATOMIC_QUANTUM_SCRIPT_RE = re.compile(
+    r"\b(?:bohr(?:_radius)?|rydberg|quantum)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_atomic_or_quantum_context(
+    *,
+    chapter: str | None = None,
+    script: str | None = None,
+) -> bool:
+    """Return True when chapter metadata or script text indicates Atomic/Quantum context."""
+    if chapter and _ATOMIC_QUANTUM_CHAPTER_RE.search(chapter):
+        return True
+    if script and _ATOMIC_QUANTUM_SCRIPT_RE.search(script):
+        return True
+    return False
+
+
 # Signature numerical ranges for context-sensitive physical constant symbols.
 # Prevents false positives on math variables like R = 5 (radius) or h = 10 (height).
 PHYSICAL_CONSTANT_SIGNATURES: dict[str, tuple[tuple[float, float], ...]] = {
+    "a_0": ((5.2e-11, 5.4e-11),),
     "g": ((9.7, 9.85), (9.99, 10.01), (32.0, 32.3)),
     "G": ((6.6e-11, 6.7e-11),),
     "R": ((8.30, 8.32), (0.082, 0.0822), (1.98, 2.01)),
@@ -129,6 +154,9 @@ SYMPY_CALLABLES: dict[str, Any] = {
     "simplify": sp.simplify,
     "expand": sp.expand,
     "factor": sp.factor,
+    "And": sp.And,
+    "Or": sp.Or,
+    "Not": sp.Not,
     # Common srepr constructors
     "Add": sp.Add,
     "Mul": sp.Mul,
@@ -261,10 +289,11 @@ def _eval_ast_node(
     symbols_map: dict[str, sp.Basic],
     *,
     allow_str_literal: bool = False,
+    allow_boolean: bool = False,
 ) -> Any:
     """Safely evaluate a whitelisted mathematical Python AST into SymPy objects."""
     if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body, symbols_map)
+        return _eval_ast_node(node.body, symbols_map, allow_boolean=allow_boolean)
 
     if isinstance(node, ast.Constant):
         val = node.value
@@ -295,11 +324,13 @@ def _eval_ast_node(
         return sym
 
     if isinstance(node, ast.UnaryOp):
-        operand = _eval_ast_node(node.operand, symbols_map)
+        operand = _eval_ast_node(node.operand, symbols_map, allow_boolean=allow_boolean)
         if isinstance(node.op, ast.UAdd):
             return +operand
         if isinstance(node.op, ast.USub):
             return -operand
+        if isinstance(node.op, ast.Not) and allow_boolean:
+            return sp.Not(operand)
         raise ExpressionParseError(f"Unsupported unary operator: {type(node.op).__name__}")
 
     if isinstance(node, ast.BinOp):
@@ -324,8 +355,43 @@ def _eval_ast_node(
         raise ExpressionParseError(f"Unsupported binary operator: {type(node.op).__name__}")
 
     if isinstance(node, (ast.Tuple, ast.List)):
-        items = [_eval_ast_node(elt, symbols_map) for elt in node.elts]
+        items = [_eval_ast_node(elt, symbols_map, allow_boolean=allow_boolean) for elt in node.elts]
         return items if isinstance(node, ast.List) else sp.Tuple(*items)
+
+    if isinstance(node, ast.Compare) and allow_boolean:
+        if not node.ops or len(node.ops) != len(node.comparators):
+            raise ExpressionParseError("Malformed comparison expression")
+        cur_left = _eval_ast_node(node.left, symbols_map, allow_boolean=False)
+        clauses: list[sp.Basic] = []
+        for op_node, comp_node in zip(node.ops, node.comparators):
+            right_val = _eval_ast_node(comp_node, symbols_map, allow_boolean=False)
+            if isinstance(op_node, ast.Lt):
+                clause = sp.Lt(cur_left, right_val)
+            elif isinstance(op_node, ast.LtE):
+                clause = sp.Le(cur_left, right_val)
+            elif isinstance(op_node, ast.Gt):
+                clause = sp.Gt(cur_left, right_val)
+            elif isinstance(op_node, ast.GtE):
+                clause = sp.Ge(cur_left, right_val)
+            elif isinstance(op_node, ast.Eq):
+                clause = sp.Eq(cur_left, right_val)
+            elif isinstance(op_node, ast.NotEq):
+                clause = sp.Ne(cur_left, right_val)
+            else:
+                raise ExpressionParseError(
+                    f"Unsupported comparison operator: {type(op_node).__name__}"
+                )
+            clauses.append(clause)
+            cur_left = right_val
+        return clauses[0] if len(clauses) == 1 else sp.And(*clauses)
+
+    if isinstance(node, ast.BoolOp) and allow_boolean:
+        vals = [_eval_ast_node(v, symbols_map, allow_boolean=True) for v in node.values]
+        if isinstance(node.op, ast.And):
+            return sp.And(*vals)
+        if isinstance(node.op, ast.Or):
+            return sp.Or(*vals)
+        raise ExpressionParseError(f"Unsupported boolean operator: {type(node.op).__name__}")
 
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Name):
@@ -379,11 +445,18 @@ def _has_invalid_number(expr: Any) -> bool:
     return isinstance(expr, sp.Basic) and expr.has(sp.nan, sp.zoo)
 
 
-def to_sympy_expr(value: Any, symbols_map: dict[str, sp.Basic] | None = None) -> sp.Basic | sp.MatrixBase:
+def to_sympy_expr(
+    value: Any,
+    symbols_map: dict[str, sp.Basic] | None = None,
+    *,
+    allow_boolean: bool = False,
+) -> sp.Basic | sp.MatrixBase:
     """Convert structured SymPy input (Basic, MatrixBase, int, float, dict, or AST string)."""
     sym_env = symbols_map if symbols_map is not None else {}
 
     if isinstance(value, bool):
+        if allow_boolean:
+            return sp.S.true if value else sp.S.false
         raise ExpressionParseError("Boolean value cannot be used as a mathematical expression")
 
     if isinstance(value, (sp.Basic, sp.MatrixBase)):
@@ -399,14 +472,16 @@ def to_sympy_expr(value: Any, symbols_map: dict[str, sp.Basic] | None = None) ->
         return sp.Rational(str(value))
 
     if isinstance(value, (list, tuple)):
-        return sp.Tuple(*[to_sympy_expr(item, sym_env) for item in value])
+        return sp.Tuple(
+            *[to_sympy_expr(item, sym_env, allow_boolean=allow_boolean) for item in value]
+        )
 
     if isinstance(value, Mapping):
         if "srepr" in value:
             srepr_str = value["srepr"]
             if not isinstance(srepr_str, str) or not srepr_str.strip():
                 raise ExpressionParseError("Structured 'srepr' must be a non-empty string")
-            return to_sympy_expr(srepr_str, sym_env)
+            return to_sympy_expr(srepr_str, sym_env, allow_boolean=allow_boolean)
         if "expr" in value:
             local_env = dict(sym_env)
             raw_symbols = value.get("symbols")
@@ -421,7 +496,7 @@ def to_sympy_expr(value: Any, symbols_map: dict[str, sp.Basic] | None = None) ->
                             f"Assumptions for {sym_name!r} must be a mapping"
                         )
                     local_env[sym_name] = _build_symbol(sym_name, assumptions)
-            parsed = to_sympy_expr(value["expr"], local_env)
+            parsed = to_sympy_expr(value["expr"], local_env, allow_boolean=allow_boolean)
             sym_env.update(local_env)
             return parsed
         raise ExpressionParseError(
@@ -444,7 +519,7 @@ def to_sympy_expr(value: Any, symbols_map: dict[str, sp.Basic] | None = None) ->
             raise ExpressionParseError(
                 f"Unparseable SymPy expression {text!r}: {exc.msg}"
             ) from exc
-        evaluated = _eval_ast_node(tree, sym_env)
+        evaluated = _eval_ast_node(tree, sym_env, allow_boolean=allow_boolean)
         if isinstance(evaluated, list):
             evaluated = sp.Tuple(*evaluated)
         if not isinstance(evaluated, (sp.Basic, sp.MatrixBase)):
@@ -513,11 +588,55 @@ def expressions_equivalent(expr_a: sp.Basic, expr_b: sp.Basic) -> bool:
     return False
 
 
+def _is_subquestion_option_container(val: Any) -> bool:
+    """Return True if val represents a sub-question's option dict or sequence of option items."""
+    if isinstance(val, Mapping):
+        return "expr" not in val and "srepr" not in val
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        return len(val) == 0 or all(
+            isinstance(item, Mapping) and any(k in item for k in ("id", "key", "label"))
+            for item in val
+        )
+    return False
+
+
+def _is_subquestion_options_map(raw_options: Any) -> bool:
+    """Return True when raw_options maps sub-question keys (e.g. 'q1', 'q2') to option sets."""
+    if not isinstance(raw_options, Mapping) or not raw_options:
+        return False
+    if "expr" in raw_options or "srepr" in raw_options:
+        return False
+    return all(_is_subquestion_option_container(v) for v in raw_options.values())
+
+
+def _normalize_subquestion_options(
+    raw_options: Mapping[Any, Any],
+    symbols_map: dict[str, sp.Basic],
+) -> dict[str, dict[str, sp.Basic]]:
+    """Normalize nested paragraph sub-question options into sub_key -> {opt_key -> expr}."""
+    if not raw_options:
+        raise DistractorEquivalenceError("Options mapping cannot be empty")
+    nested: dict[str, dict[str, sp.Basic]] = {}
+    for sub_key, sub_raw in raw_options.items():
+        sub_key_str = str(sub_key)
+        # Validate each sub-question strictly as a flat choice option collection (_depth=1).
+        nested[sub_key_str] = _normalize_options(
+            sub_raw,
+            symbols_map,
+            question_type="single_choice",
+            _depth=1,
+        )
+    return nested
+
+
 def _normalize_options(
     raw_options: Any,
     symbols_map: dict[str, sp.Basic],
+    *,
+    question_type: str | None = None,
+    _depth: int = 0,
 ) -> dict[str, sp.Basic]:
-    """Normalize options (dict, list of dicts, or list of expressions) into key -> SymPy expr."""
+    """Normalize options (dict, list of dicts, or paragraph sub-question map) into key -> SymPy expr."""
     if raw_options is None:
         raise DistractorEquivalenceError("Options cannot be None for choice questions")
 
@@ -525,6 +644,28 @@ def _normalize_options(
     if isinstance(raw_options, Mapping):
         if not raw_options:
             raise DistractorEquivalenceError("Options mapping cannot be empty")
+        if (
+            _depth == 0
+            and _is_subquestion_options_map(raw_options)
+            and (
+                question_type == "paragraph"
+                or (
+                    question_type is None
+                    and all(len(v) >= 2 for v in raw_options.values())
+                )
+            )
+        ):
+            nested = _normalize_subquestion_options(raw_options, symbols_map)
+            for sub_key_str, sub_normalized in nested.items():
+                for opt_key, opt_expr in sub_normalized.items():
+                    flat_key = f"{sub_key_str}.{opt_key}"
+                    if flat_key in normalized:
+                        raise DistractorEquivalenceError(
+                            f"Duplicate option identifier: {flat_key!r}"
+                        )
+                    normalized[flat_key] = opt_expr
+            return normalized
+
         for key, val in raw_options.items():
             key_str = str(key)
             if isinstance(val, Mapping) and "expr" not in val and "srepr" not in val:
@@ -625,7 +766,77 @@ def verify_distractors(
             "correct_keys": dict(correct_answer),
         }
 
-    parsed_options = _normalize_options(options, sym_env)
+    if question_type == "paragraph" and _is_subquestion_options_map(options):
+        nested_options = _normalize_subquestion_options(options, sym_env)
+        if not isinstance(correct_answer, Mapping) or not correct_answer:
+            raise DistractorEquivalenceError(
+                "paragraph with sub-question options requires a mapping correct_answer "
+                "(e.g. {'q1': 'A', 'q2': 'B'})"
+            )
+        ans_map = {str(k): v for k, v in correct_answer.items()}
+        ans_expr_map = (
+            {str(k): v for k, v in correct_answer_expr.items()}
+            if isinstance(correct_answer_expr, Mapping)
+            else {}
+        )
+
+        sub_correct_keys: dict[str, Any] = {}
+        sub_correct_exprs: dict[str, sp.Basic] = {}
+        for sub_key, sub_opts in nested_options.items():
+            if len(sub_opts) < 2:
+                raise DistractorEquivalenceError(
+                    f"Sub-question {sub_key!r} requires at least 2 options, got {len(sub_opts)}"
+                )
+            if sub_key not in ans_map:
+                raise DistractorEquivalenceError(
+                    f"Missing correct_answer entry for paragraph sub-question {sub_key!r}"
+                )
+            sub_ans = ans_map[sub_key]
+            sub_ans_expr = ans_expr_map.get(sub_key)
+            is_multi = not isinstance(sub_ans, (str, bytes)) and isinstance(
+                sub_ans, (Sequence, set, frozenset)
+            )
+            sub_qtype = "multi_correct" if is_multi else "single_choice"
+            try:
+                sub_res = verify_distractors(
+                    sub_qtype,
+                    sub_ans,
+                    sub_opts,
+                    correct_answer_expr=sub_ans_expr,
+                    symbols_map=sym_env,
+                )
+            except DistractorEquivalenceError as exc:
+                raise DistractorEquivalenceError(
+                    f"Sub-question {sub_key!r}: {exc}"
+                ) from exc
+
+            if is_multi:
+                sub_correct_keys[sub_key] = sub_res["correct_keys"]
+            else:
+                sub_correct_keys[sub_key] = sub_res["correct_keys"][0]
+                if sub_res.get("correct_expr") is not None:
+                    sub_correct_exprs[sub_key] = sub_res["correct_expr"]
+
+        for extra_key, extra_ans in ans_map.items():
+            if extra_key in nested_options:
+                continue
+            extra_expr = to_sympy_expr(extra_ans, sym_env)
+            if extra_key in ans_expr_map:
+                derived_extra = to_sympy_expr(ans_expr_map[extra_key], sym_env)
+                if not expressions_equivalent(extra_expr, derived_extra):
+                    raise DistractorEquivalenceError(
+                        f"Sub-question {extra_key!r} answer ({extra_expr}) does not match "
+                        f"verified expression ({derived_extra})"
+                    )
+            sub_correct_exprs[extra_key] = extra_expr
+
+        return {
+            "options": nested_options,
+            "correct_keys": sub_correct_keys,
+            "sub_correct_exprs": sub_correct_exprs,
+        }
+
+    parsed_options = _normalize_options(options, sym_env, question_type=question_type)
     if len(parsed_options) < 2:
         raise DistractorEquivalenceError(
             f"Choice question requires at least 2 options, got {len(parsed_options)}"
@@ -768,12 +979,151 @@ def _matches_physical_signature(name: str, value: float) -> bool:
     return any(low <= value <= high for low, high in ranges)
 
 
+RECOGNIZED_PHYSICAL_CONSTANTS = UNAMBIGUOUS_PHYSICAL_CONSTANTS | frozenset(
+    PHYSICAL_CONSTANT_SIGNATURES.keys()
+)
+_INDEXED_VARIABLE_RE = re.compile(r"^[A-Za-z]+_?\d+$")
+_GREEK_PARAMETER_SYMBOLS = frozenset(
+    {
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "epsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "iota",
+        "kappa",
+        "lambda",
+        "mu",
+        "nu",
+        "xi",
+        "rho",
+        "tau",
+        "upsilon",
+        "phi",
+        "chi",
+        "psi",
+        "omega",
+    }
+)
+
+
+def _is_symbolic_variable_in_context(
+    name: str,
+    symbols_map: Mapping[str, Any] | None = None,
+    namespace: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when `name` is a free symbolic variable (e.g. kinematic acceleration `a_0`)."""
+    sym_val = symbols_map.get(name) if symbols_map else None
+    if isinstance(sym_val, sp.Symbol):
+        return True
+    ns_val = namespace.get(name) if namespace else None
+    if isinstance(ns_val, sp.Symbol):
+        return True
+    if isinstance(ns_val, sp.Basic) and bool(ns_val.free_symbols):
+        return True
+    return False
+
+
+def is_recognized_physical_constant(
+    name: str,
+    value: float | None = None,
+    *,
+    chapter: str | None = None,
+    script: str | None = None,
+) -> bool:
+    """Return True only when `name` refers to a recognized universal physical constant."""
+    if name in UNAMBIGUOUS_PHYSICAL_CONSTANTS:
+        return True
+    if name == "a_0":
+        if value is not None:
+            return _matches_physical_signature("a_0", value)
+        return _is_atomic_or_quantum_context(chapter=chapter, script=script)
+    if _INDEXED_VARIABLE_RE.fullmatch(name) or name in _GREEK_PARAMETER_SYMBOLS:
+        return False
+    if name not in PHYSICAL_CONSTANT_SIGNATURES:
+        return False
+    if value is None:
+        return True
+    return _matches_physical_signature(name, value)
+
+
+def filter_recognized_constants_used(
+    constants_used: Any,
+    declared_constants: Mapping[str, Any] | None = None,
+    *,
+    chapter: str | None = None,
+    script: str | None = None,
+    symbols_map: Mapping[str, Any] | None = None,
+    namespace: Mapping[str, Any] | None = None,
+) -> Any:
+    """Strip ordinary local/Greek variables while preserving declared & universal constants."""
+    if constants_used is None:
+        return None
+    declared_keys = (
+        {str(k) for k in declared_constants.keys()}
+        if isinstance(declared_constants, Mapping)
+        else set()
+    )
+    atomic_ctx = _is_atomic_or_quantum_context(chapter=chapter, script=script)
+    if isinstance(constants_used, Mapping):
+        filtered: dict[str, Any] = {}
+        for k, v in constants_used.items():
+            key = str(k)
+            if key == "a_0" and key not in declared_keys:
+                if v is None:
+                    if atomic_ctx and not _is_symbolic_variable_in_context(
+                        key, symbols_map, namespace
+                    ):
+                        filtered[key] = v
+                    continue
+                try:
+                    num_val = _extract_constant_value(v, key)
+                except PhysicalConstantError:
+                    continue
+                if atomic_ctx or _matches_physical_signature(key, num_val):
+                    filtered[key] = v
+                continue
+            if key in declared_keys or is_recognized_physical_constant(
+                key, chapter=chapter, script=script
+            ):
+                if v is not None and key not in declared_keys and key in PHYSICAL_CONSTANT_SIGNATURES:
+                    try:
+                        num_val = _extract_constant_value(v, key)
+                    except PhysicalConstantError:
+                        continue
+                    if not _matches_physical_signature(key, num_val):
+                        continue
+                filtered[key] = v
+        return filtered
+    if isinstance(constants_used, Iterable) and not isinstance(constants_used, (str, bytes)):
+        out_items: list[str] = []
+        for item in constants_used:
+            key = str(item)
+            if key == "a_0" and key not in declared_keys:
+                if _is_symbolic_variable_in_context(key, symbols_map, namespace) and not atomic_ctx:
+                    continue
+                if atomic_ctx:
+                    out_items.append(key)
+                continue
+            if key in declared_keys or is_recognized_physical_constant(
+                key, chapter=chapter, script=script
+            ):
+                out_items.append(key)
+        return out_items
+    return constants_used
+
+
 def inspect_script_physical_constants(
     script: str,
     script_globals: Mapping[str, Any],
     *,
     question_type: str | None = None,
     sub_branch: str | None = None,
+    chapter: str | None = None,
+    declared_constants: Mapping[str, Any] | None = None,
 ) -> dict[str, float | None]:
     """Inspect AST and globals for physical constants used in numerical computation."""
     detected: dict[str, float | None] = {}
@@ -815,6 +1165,12 @@ def inspect_script_physical_constants(
             candidates[name] = script_globals[name]
 
     is_physics_ctx = sub_branch in {"physics", "physical_chem"}
+    is_atomic_ctx = _is_atomic_or_quantum_context(chapter=chapter, script=script)
+    declared_keys = (
+        {str(k) for k in declared_constants.keys()}
+        if isinstance(declared_constants, Mapping)
+        else set()
+    )
     for name, val in candidates.items():
         if isinstance(val, sp.Symbol):
             continue
@@ -829,6 +1185,13 @@ def inspect_script_physical_constants(
 
         if name in UNAMBIGUOUS_PHYSICAL_CONSTANTS:
             detected[name] = num_val
+        elif name == "a_0":
+            if (
+                name in declared_keys
+                or is_atomic_ctx
+                or _matches_physical_signature("a_0", num_val)
+            ):
+                detected[name] = num_val
         elif _matches_physical_signature(name, num_val):
             detected[name] = num_val
         elif is_physics_ctx and name == "g":
@@ -842,6 +1205,10 @@ def verify_physical_constants(
     *,
     constants_used: Any = None,
     inferred_constants: Mapping[str, float | None] | None = None,
+    chapter: str | None = None,
+    script: str | None = None,
+    symbols_map: Mapping[str, Any] | None = None,
+    namespace: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
     """Verify all physical constants used in numerical computation are declared & consistent."""
     if declared_constants is None:
@@ -856,17 +1223,63 @@ def verify_physical_constants(
             f"declared_constants must be a mapping, got {type(declared_constants).__name__}"
         )
 
+    atomic_ctx = _is_atomic_or_quantum_context(chapter=chapter, script=script)
     used_map: dict[str, float | None] = {}
     if constants_used is not None:
         if isinstance(constants_used, Mapping):
             for k, v in constants_used.items():
                 key = str(k)
-                used_map[key] = (
-                    None if v is None else _extract_constant_value(v, key)
-                )
+                if key == "a_0" and key not in declared_map:
+                    if v is None:
+                        if not (
+                            _is_symbolic_variable_in_context(key, symbols_map, namespace)
+                            and not atomic_ctx
+                        ):
+                            used_map[key] = None
+                        continue
+                    try:
+                        num_val = _extract_constant_value(v, key)
+                    except PhysicalConstantError:
+                        # Free symbolic a_0 (e.g. elevator acceleration) is not Bohr radius.
+                        continue
+                    if atomic_ctx or _matches_physical_signature(key, num_val):
+                        used_map[key] = num_val
+                    continue
+                if key not in declared_map and not is_recognized_physical_constant(
+                    key, chapter=chapter, script=script
+                ):
+                    continue
+                if v is None:
+                    used_map[key] = None
+                    continue
+                try:
+                    num_val = _extract_constant_value(v, key)
+                except PhysicalConstantError:
+                    if key in declared_map or key in UNAMBIGUOUS_PHYSICAL_CONSTANTS:
+                        raise
+                    continue
+                if key not in declared_map and not is_recognized_physical_constant(
+                    key, num_val, chapter=chapter, script=script
+                ):
+                    continue
+                used_map[key] = num_val
         elif isinstance(constants_used, Iterable) and not isinstance(constants_used, (str, bytes)):
             for item in constants_used:
-                used_map[str(item)] = None
+                key = str(item)
+                if key == "a_0" and key not in declared_map:
+                    if (
+                        _is_symbolic_variable_in_context(key, symbols_map, namespace)
+                        and not atomic_ctx
+                    ):
+                        continue
+                    # Explicitly listed in constants_used (and not a free symbol in script): Bohr radius.
+                    used_map[key] = None
+                    continue
+                if key not in declared_map and not is_recognized_physical_constant(
+                    key, chapter=chapter, script=script
+                ):
+                    continue
+                used_map[key] = None
         else:
             raise PhysicalConstantError(
                 "constants_used must be a mapping or sequence of constant names"
@@ -1095,6 +1508,96 @@ CONDITION_ALIASES: dict[str, tuple[str, float]] = {
 }
 
 
+def _evaluate_boolean_or_relational_check(
+    expr: sp.Basic,
+    check_env: Mapping[str, sp.Basic],
+    check_name: str,
+) -> None:
+    """Evaluate a SymPy Relational / Boolean assertion under `check_env`."""
+    if expr is sp.S.true or expr is True:
+        return
+    if expr is sp.S.false or expr is False:
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} failed: relational/boolean {expr} evaluated to False"
+        )
+
+    subs_pairs = {}
+    for sym in getattr(expr, "free_symbols", ()):
+        if sym.name in check_env and check_env[sym.name] != sym:
+            subs_pairs[sym] = check_env[sym.name]
+
+    try:
+        resolved = expr.subs(subs_pairs) if subs_pairs else expr
+    except Exception as exc:
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} could not substitute symbols in {expr}: {exc}"
+        ) from exc
+
+    if resolved is sp.S.true or resolved is True:
+        return
+    if resolved is sp.S.false or resolved is False:
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} failed: {expr} evaluated to False"
+        )
+
+    if isinstance(resolved, Relational):
+        _evaluate_relational_or_numeric(resolved.lhs, resolved.rel_op, resolved.rhs, check_name)
+        return
+
+    if isinstance(resolved, sp.And):
+        for clause in resolved.args:
+            _evaluate_boolean_or_relational_check(clause, check_env, check_name)
+        return
+
+    if isinstance(resolved, sp.Or):
+        errors: list[SanityCheckError] = []
+        for clause in resolved.args:
+            try:
+                _evaluate_boolean_or_relational_check(clause, check_env, check_name)
+                return
+            except SanityCheckError as exc:
+                errors.append(exc)
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} failed: none of disjunction {resolved} held ({errors[0] if errors else 'empty'})"
+        )
+
+    try:
+        simplified = sp.simplify(resolved)
+    except Exception as exc:
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} could not evaluate boolean {resolved}: {exc}"
+        ) from exc
+
+    if simplified is sp.S.true or simplified is True:
+        return
+    if simplified is sp.S.false or simplified is False:
+        raise SanityCheckError(
+            f"Sanity check {check_name!r} failed: {expr} evaluated to False"
+        )
+    if isinstance(simplified, Relational):
+        _evaluate_relational_or_numeric(simplified.lhs, simplified.rel_op, simplified.rhs, check_name)
+        return
+
+    if hasattr(resolved, "free_symbols") and not resolved.free_symbols and hasattr(resolved, "evalf"):
+        try:
+            evaluated = resolved.evalf()
+        except Exception as exc:
+            raise SanityCheckError(
+                f"Sanity check {check_name!r} could not evaluate {resolved}: {exc}"
+            ) from exc
+        if evaluated is sp.S.true or evaluated is True:
+            return
+        if evaluated is sp.S.false or evaluated is False:
+            raise SanityCheckError(
+                f"Sanity check {check_name!r} failed: {expr} evaluated to False"
+            )
+
+    raise SanityCheckError(
+        f"Sanity check {check_name!r} is indeterminate for {expr}; "
+        "provide symbol assumptions or concrete values"
+    )
+
+
 def _evaluate_single_sanity_check(
     spec: Mapping[str, Any],
     symbols_map: dict[str, sp.Basic],
@@ -1124,18 +1627,26 @@ def _evaluate_single_sanity_check(
             ):
                 if isinstance(v, float):
                     if math.isfinite(v):
-                        check_env.setdefault(k, sp.Rational(str(v)))
+                        parsed_ns_val = sp.Rational(str(v))
+                        if k not in check_env or isinstance(check_env[k], sp.Symbol):
+                            check_env[k] = parsed_ns_val
                 elif isinstance(v, int):
-                    check_env.setdefault(k, sp.Integer(v))
+                    parsed_ns_val = sp.Integer(v)
+                    if k not in check_env or isinstance(check_env[k], sp.Symbol):
+                        check_env[k] = parsed_ns_val
                 else:
-                    check_env.setdefault(k, v)
+                    if (
+                        k not in check_env
+                        or (isinstance(check_env[k], sp.Symbol) and not getattr(v, "free_symbols", True))
+                    ):
+                        check_env[k] = v
 
     if "expr" in spec:
-        expr = to_sympy_expr(spec["expr"], check_env)
+        expr = to_sympy_expr(spec["expr"], check_env, allow_boolean=True)
     elif "variable" in spec:
         var_name = str(spec["variable"])
         if namespace and var_name in namespace:
-            expr = to_sympy_expr(namespace[var_name], check_env)
+            expr = to_sympy_expr(namespace[var_name], check_env, allow_boolean=True)
         elif var_name in check_env:
             expr = check_env[var_name]
         else:
@@ -1153,6 +1664,14 @@ def _evaluate_single_sanity_check(
     condition = spec.get("condition")
     has_bounds = "min" in spec or "max" in spec
     has_op = "op" in spec
+
+    if isinstance(expr, (Relational, BooleanFunction)) or expr in (sp.S.true, sp.S.false):
+        if condition is not None or has_op or has_bounds:
+            raise SanityCheckError(
+                f"Sanity check {name!r} cannot combine boolean/relational expression {expr} with numeric condition/op/bounds"
+            )
+        _evaluate_boolean_or_relational_check(expr, check_env, name)
+        return {"name": name, "passed": True, "expr": str(expr)}
 
     if condition is not None:
         cond_key = str(condition).strip()
@@ -1291,6 +1810,8 @@ def validate_sympy_verification(
     expected_sanity_checks: Sequence[Any] | None = None,
     symbols_map: dict[str, sp.Basic] | None = None,
     namespace: Mapping[str, Any] | None = None,
+    chapter: str | None = None,
+    script: str | None = None,
 ) -> dict[str, Any]:
     """Run full SymPy mathematical, distractor, constant, tolerance, and sanity validation."""
     if question_type is not None and question_type not in VALID_QUESTION_TYPES:
@@ -1304,11 +1825,16 @@ def validate_sympy_verification(
         declared_constants,
         constants_used=constants_used,
         inferred_constants=inferred_constants,
+        chapter=chapter,
+        script=script,
+        symbols_map=sym_env,
+        namespace=namespace,
     )
 
     distractor_info: dict[str, Any] | None = None
     parsed_ans_expr: sp.Basic | None = None
     parsed_options_flat: dict[str, sp.Basic] = {}
+    sub_correct_exprs: dict[str, sp.Basic] | None = None
 
     if question_type in {"single_choice", "multi_correct", "match_list"} or (
         question_type == "paragraph" and options is not None
@@ -1330,9 +1856,19 @@ def validate_sympy_verification(
                 **{f"left.{k}": v for k, v in opts_obj["left"].items()},
                 **{f"right.{k}": v for k, v in opts_obj["right"].items()},
             }
+        elif question_type == "paragraph" and isinstance(opts_obj, Mapping) and any(
+            isinstance(v, Mapping) for v in opts_obj.values()
+        ):
+            parsed_options_flat = {
+                f"{sub_key}.{opt_key}": opt_val
+                for sub_key, sub_map in opts_obj.items()
+                if isinstance(sub_map, Mapping)
+                for opt_key, opt_val in sub_map.items()
+            }
         else:
             parsed_options_flat = dict(opts_obj)
         parsed_ans_expr = distractor_info.get("correct_expr")
+        sub_correct_exprs = distractor_info.get("sub_correct_exprs")
     else:
         if correct_answer_expr is not None:
             parsed_ans_expr = to_sympy_expr(correct_answer_expr, sym_env)
@@ -1342,7 +1878,11 @@ def validate_sympy_verification(
             raise ValidationError("correct_answer is required for numerical questions")
 
         if options is not None:
-            parsed_options_flat = _normalize_options(options, sym_env)
+            parsed_options_flat = _normalize_options(
+                options,
+                sym_env,
+                question_type=question_type,
+            )
             verify_pairwise_distinct_options(parsed_options_flat)
 
     if (
@@ -1371,6 +1911,12 @@ def validate_sympy_verification(
         symbols_map=sym_env,
         namespace=namespace,
     )
+
+    for sub_key, sub_expr in (sub_correct_exprs or {}).items():
+        if _has_invalid_number(sub_expr) or sub_expr in (sp.oo, -sp.oo):
+            raise SanityCheckError(
+                f"Sub-question {sub_key!r} answer has non-finite expression: {sub_expr}"
+            )
 
     numeric_value: float | None = None
     if parsed_ans_expr is not None and not parsed_ans_expr.free_symbols:

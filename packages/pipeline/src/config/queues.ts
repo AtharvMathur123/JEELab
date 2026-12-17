@@ -27,26 +27,35 @@ export const QUEUE_NAMES = {
   PUBLISH: 'publish',
 } as const satisfies Record<string, PipelineQueueName>;
 
+export const DEFAULT_PIPELINE_WORKER_CONCURRENCY = 3;
+
 export const DEFAULT_QUEUE_CONCURRENCY: Record<PipelineQueueName, number> = {
-  ideation: 4,
-  generation: 4,
-  verification: 4,
-  diagram: 4,
-  validation: 4,
-  repair: 2,
-  publish: 4,
+  ideation: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  generation: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  verification: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  diagram: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  validation: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  repair: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
+  publish: DEFAULT_PIPELINE_WORKER_CONCURRENCY,
 };
 
 export const TRANSIENT_HTTP_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
 const TRANSIENT_NODE_ERROR_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
+  'ECONNABORTED',
   'ETIMEDOUT',
   'EAI_AGAIN',
   'ENOTFOUND',
   'EPIPE',
   'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
 ]);
+
+const TRANSIENT_MESSAGE_RE =
+  /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|RATE_LIMIT|ECONNRESET|ETIMEDOUT|ECONNABORTED|EPIPE|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b|fetch failed|headers timeout|socket hang up/i;
 
 export const DEFAULT_TRANSIENT_BACKOFF_DELAY_MS = 1_000;
 export const DEFAULT_MAX_BACKOFF_DELAY_MS = 32_000;
@@ -103,20 +112,37 @@ export function isTransientError(error: unknown): boolean {
     return true;
   }
 
-  const statusCandidate = record.status ?? record.statusCode;
-  if (typeof statusCandidate === 'number' && TRANSIENT_HTTP_STATUS_CODES.has(statusCandidate)) {
-    return true;
+  const seen = new Set<object>();
+  let current: unknown = error;
+  let depth = 0;
+
+  while (current && typeof current === 'object' && depth <= 4) {
+    if (seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+
+    const node = current as Record<string, unknown>;
+    const statusCandidate = node.status ?? node.statusCode;
+    if (typeof statusCandidate === 'number' && TRANSIENT_HTTP_STATUS_CODES.has(statusCandidate)) {
+      return true;
+    }
+
+    const codeCandidate = node.code;
+    if (typeof codeCandidate === 'string' && TRANSIENT_NODE_ERROR_CODES.has(codeCandidate)) {
+      return true;
+    }
+
+    const message = typeof node.message === 'string' ? node.message : '';
+    if (TRANSIENT_MESSAGE_RE.test(message)) {
+      return true;
+    }
+
+    current = node.cause;
+    depth += 1;
   }
 
-  const codeCandidate = record.code;
-  if (typeof codeCandidate === 'string' && TRANSIENT_NODE_ERROR_CODES.has(codeCandidate)) {
-    return true;
-  }
-
-  const message = typeof record.message === 'string' ? record.message : '';
-  return /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|RATE_LIMIT|ECONNRESET|ETIMEDOUT)\b/i.test(
-    message,
-  );
+  return false;
 }
 
 /**
@@ -241,6 +267,7 @@ export async function enqueueStageJob(
   });
 
   return queue.add(validated.stage, validated, {
+    ...(validated.stage === 'repair' ? { attempts: 1 } : {}),
     ...restOptions,
     jobId,
   });

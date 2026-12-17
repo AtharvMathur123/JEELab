@@ -38,15 +38,20 @@ const PipelineEnvSchema = z.object({
   GEMINI_SOLVER_B_MODEL: z.string().trim().min(1).default('gemini-2.5-flash'),
   GEMINI_VLM_MODEL: z.string().trim().min(1).default('gemini-2.5-flash'),
   GEMINI_JUDGE_MODEL: z.string().trim().min(1).default('gemini-2.5-pro'),
+  GEMINI_LIGHT_MODEL: z.string().trim().min(1).default('gemini-3.1-flash-lite'),
   GEMINI_EMBEDDING_MODEL: z.literal(EMBEDDING_MODEL).default(EMBEDDING_MODEL),
   GEMINI_EMBEDDING_DIMENSIONS: z.literal(EMBEDDING_DIMENSIONS).default(EMBEDDING_DIMENSIONS),
   REDIS_URL: z.string().trim().min(1).default('redis://127.0.0.1:6379'),
   DATABASE_URL: z.string().trim().min(1).optional(),
   PER_QUESTION_MAX_TOKENS: z.coerce.number().int().positive().default(120_000),
   PER_QUESTION_MAX_COST_USD: z.coerce.number().positive().default(0.5),
+  PER_QUESTION_MAX_DURATION_MS: z.coerce.number().int().positive().optional(),
+  PIPELINE_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(3),
   BATCH_MAX_FAILURE_RATE: z.coerce.number().min(0).max(1).default(0.5),
   BATCH_MAX_COST_USD: z.coerce.number().positive().default(10.0),
   MAX_REPAIR_ATTEMPTS: z.literal(MAX_REPAIR_ATTEMPTS).default(MAX_REPAIR_ATTEMPTS),
+  VERTEX_FLEX_PAYGO: z.preprocess(parseEnvBoolean, z.boolean()).default(false),
+  VERTEX_FLEX_FALLBACK_STANDARD: z.preprocess(parseEnvBoolean, z.boolean()).default(false),
 });
 
 export type PipelineEnv = z.infer<typeof PipelineEnvSchema>;
@@ -75,6 +80,7 @@ export function loadPipelineEnv(
     GEMINI_SOLVER_B_MODEL: rawEnv.GEMINI_SOLVER_B_MODEL || undefined,
     GEMINI_VLM_MODEL: rawEnv.GEMINI_VLM_MODEL || undefined,
     GEMINI_JUDGE_MODEL: rawEnv.GEMINI_JUDGE_MODEL || undefined,
+    GEMINI_LIGHT_MODEL: rawEnv.GEMINI_LIGHT_MODEL || undefined,
     GEMINI_EMBEDDING_MODEL: rawEnv.GEMINI_EMBEDDING_MODEL || undefined,
     GEMINI_EMBEDDING_DIMENSIONS: rawEnv.GEMINI_EMBEDDING_DIMENSIONS
       ? Number(rawEnv.GEMINI_EMBEDDING_DIMENSIONS)
@@ -83,11 +89,21 @@ export function loadPipelineEnv(
     DATABASE_URL: rawEnv.DATABASE_URL || undefined,
     PER_QUESTION_MAX_TOKENS: rawEnv.PER_QUESTION_MAX_TOKENS || undefined,
     PER_QUESTION_MAX_COST_USD: rawEnv.PER_QUESTION_MAX_COST_USD || undefined,
+    PER_QUESTION_MAX_DURATION_MS: rawEnv.PER_QUESTION_MAX_DURATION_MS || undefined,
+    PIPELINE_WORKER_CONCURRENCY: rawEnv.PIPELINE_WORKER_CONCURRENCY || undefined,
     BATCH_MAX_FAILURE_RATE: rawEnv.BATCH_MAX_FAILURE_RATE || undefined,
     BATCH_MAX_COST_USD: rawEnv.BATCH_MAX_COST_USD || undefined,
     MAX_REPAIR_ATTEMPTS: rawEnv.MAX_REPAIR_ATTEMPTS
       ? Number(rawEnv.MAX_REPAIR_ATTEMPTS)
       : undefined,
+    VERTEX_FLEX_PAYGO:
+      rawEnv.VERTEX_FLEX_PAYGO !== undefined
+        ? rawEnv.VERTEX_FLEX_PAYGO
+        : undefined,
+    VERTEX_FLEX_FALLBACK_STANDARD:
+      rawEnv.VERTEX_FLEX_FALLBACK_STANDARD !== undefined
+        ? rawEnv.VERTEX_FLEX_FALLBACK_STANDARD
+        : undefined,
   });
 }
 

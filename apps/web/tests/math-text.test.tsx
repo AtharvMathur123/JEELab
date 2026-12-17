@@ -44,4 +44,22 @@ describe('MathText & DiagramSvg rendering', () => {
     render(<DiagramSvg url="javascript:alert('xss')" alt="Unsafe diagram" />);
     expect(screen.queryByRole('img', { name: 'Unsafe diagram' })).toBeNull();
   });
+
+  it('renders inline Markdown **bold** in non-math text segments while leaving $math$ intact', () => {
+    const { container } = render(
+      <MathText
+        text={
+          'Match **List I** with **List II**: **P -> 2** where $a**2 + b = c$ and leave **unclosed intact.'
+        }
+      />,
+    );
+
+    const strongEls = Array.from(container.querySelectorAll('strong')).map((el) => el.textContent);
+    expect(strongEls).toEqual(['List I', 'List II', 'P -> 2']);
+    expect(container.querySelectorAll('.katex').length).toBe(1);
+    expect(container.textContent).toContain('where ');
+    expect(container.textContent).toContain('**unclosed intact.');
+    expect(container.textContent).not.toContain('**List I**');
+    expect(container.textContent).not.toContain('**P -> 2**');
+  });
 });

@@ -8,7 +8,7 @@ import {
 import type { PipelineQueueMap, PipelineQueueName } from '../config/queues.js';
 import type { SqlQueryable } from '../stage1/atomic-concept-sampler.js';
 
-export const DEFAULT_MIN_SAMPLES_FOR_FAILURE_RATE = 4 as const;
+export const DEFAULT_MIN_SAMPLES_FOR_FAILURE_RATE = 15 as const;
 
 export class BatchCircuitBreakerError extends Error {
   readonly retryable = false as const;

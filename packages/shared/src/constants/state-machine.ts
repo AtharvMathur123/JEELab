@@ -110,7 +110,7 @@ export const REQUIRED_GATE_NAMES_FOR_PUBLISH = [
   'syllabus_check',
 ] as const;
 
-export const PYQ_SIMILARITY_CEILING = 0.78 as const;
+export const PYQ_SIMILARITY_CEILING = 0.85 as const;
 export const EMBEDDING_MODEL = 'gemini-embedding-001' as const;
 export const EMBEDDING_DIMENSIONS = 1536 as const;
 export const MAX_REPAIR_ATTEMPTS = 3 as const;

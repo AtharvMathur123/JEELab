@@ -119,7 +119,7 @@ describe('Question lifecycle state machine & marking rules', () => {
       negativeMarks: -2,
       unattemptedMarks: 0,
     });
-    expect(PYQ_SIMILARITY_CEILING).toBe(0.78);
+    expect(PYQ_SIMILARITY_CEILING).toBe(0.85);
     expect(EMBEDDING_MODEL).toBe('gemini-embedding-001');
     expect(EMBEDDING_DIMENSIONS).toBe(1536);
   });
@@ -396,7 +396,7 @@ describe('Ideation, validation, API DTO, and telemetry schemas', () => {
     ).toThrow();
   });
 
-  it('enforces Anti-"Wrong Physics" assumptions, 0.78 PYQ ceiling, and syllabus check', () => {
+  it('enforces Anti-"Wrong Physics" assumptions, 0.85 PYQ ceiling, and syllabus check', () => {
     expect(() =>
       SolverAssumptionPayloadSchema.parse({
         solver_id: 'solver_a',
@@ -440,7 +440,7 @@ describe('Ideation, validation, API DTO, and telemetry schemas', () => {
       SimilarityGateResultSchema.parse({
         embedding_model: EMBEDDING_MODEL,
         dimensions: EMBEDDING_DIMENSIONS,
-        pyq_similarity_score: 0.79,
+        pyq_similarity_score: 0.86,
         duplicate_similarity_score: 0.1,
         passed: true,
       }),

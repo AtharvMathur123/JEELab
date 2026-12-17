@@ -61,8 +61,10 @@ INSERT INTO public.pyq_blueprints (
   -- Inorganic Chemistry (4)
   ('20000001-0001-4000-8000-000000000024', 'Chemistry', 'inorganic_chem', 'Coordination Compounds',
    'Cross-correlate ligand field strength, d-electron spin pairing, stereochemical isomer enumeration (geometrical + optical), and spin-only magnetic moment across neutral and charged complex series.', 0),
-  ('20000001-0001-4000-8000-000000000025', 'Chemistry', 'inorganic_chem', 'p-Block Elements',
-   'Synthesize structural bond-order, lone-pair geometry, back-bonding Lewis acidity, and controlled hydrolysis products across main-group hydrides, halides, and oxoacid families.', 0),
+  ('20000001-0001-4000-8000-000000000025', 'Chemistry', 'inorganic_chem', 'p-Block Elements (Groups 15-18)',
+   'Synthesize structural bond-order, lone-pair geometry, disproportionation, and controlled hydrolysis products across Group 15-18 hydrides, halides, and oxoacid families.', 0),
+  ('20000001-0001-4000-8000-000000000028', 'Chemistry', 'inorganic_chem', 'p-Block Elements (Groups 13-14)',
+   'Correlate boron/aluminium back-bonding Lewis acidity, three-center two-electron bridging geometry, and inert-pair Group 13-14 oxidation stability across halides, hydrides, and silicates.', 0),
   ('20000001-0001-4000-8000-000000000026', 'Chemistry', 'inorganic_chem', 'd and f Block Elements',
    'Diagnose pH-dependent oxyanion interconversion, aqueous disproportionation feasibility from reduction potentials, and anomalous oxidation state stability driven by d-orbital/lanthanoid contraction.', 0),
   ('20000001-0001-4000-8000-000000000027', 'Chemistry', 'inorganic_chem', 'Qualitative Salt Analysis',

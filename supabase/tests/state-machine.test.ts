@@ -271,7 +271,7 @@ describe('Phase 1 Question State Machine Triggers', () => {
       await insertPassingGateLogs(pool, q1);
       await applyValidValidationColumns(pool, q1, {
         targetStatus: 'auto_validated',
-        pyqSimilarityScore: 0.78, // exact 0.78 ceiling is allowed
+        pyqSimilarityScore: 0.85, // exact 0.85 ceiling is allowed
       });
       await pool.query(
         `UPDATE public.questions SET status = 'published' WHERE id = $1`,
@@ -524,16 +524,16 @@ describe('Phase 1 Question State Machine Triggers', () => {
     }
   });
 
-  it('blocks auto_validated/published when PYQ similarity > 0.78, VLM proof is missing, or gate logs/assumptions are missing', async () => {
+  it('blocks auto_validated/published when PYQ similarity > 0.85, VLM proof is missing, or gate logs/assumptions are missing', async () => {
     const createdIds: string[] = [];
 
     try {
-      // Case 1: pyq_similarity_score = 0.79 (exceeds 0.78 ceiling)
+      // Case 1: pyq_similarity_score = 0.86 (exceeds 0.85 ceiling)
       const qPyq = await createDraftQuestion(pool);
       createdIds.push(qPyq);
       await insertPassingGateLogs(pool, qPyq);
       await expect(
-        applyValidValidationColumns(pool, qPyq, { pyqSimilarityScore: 0.79 }),
+        applyValidValidationColumns(pool, qPyq, { pyqSimilarityScore: 0.86 }),
       ).rejects.toThrow(/pyq_similarity_score/i);
 
       await expect(
@@ -660,7 +660,7 @@ describe('Phase 1 Question State Machine Triggers', () => {
       ]);
       await expect(
         pool.query(
-          `UPDATE public.questions SET pyq_similarity_score = 0.85 WHERE id = $1`,
+          `UPDATE public.questions SET pyq_similarity_score = 0.86 WHERE id = $1`,
           [qCols],
         ),
       ).rejects.toThrow(/pyq_similarity_score/i);

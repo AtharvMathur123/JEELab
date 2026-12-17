@@ -609,6 +609,53 @@ async function printCanaryReport(params: {
   };
 }
 
+export interface CanaryQueueCleanupLike {
+  pause(): Promise<void>;
+  drain(delayed?: boolean): Promise<void>;
+  obliterate(opts?: { force?: boolean }): Promise<void>;
+}
+
+/**
+ * Pauses, drains pending/delayed jobs, and obliterates Redis keys for every queue
+ * in an isolated canary queue prefix so timed-out runs never leave jobs behind.
+ */
+export async function drainCanaryQueues(
+  queues: Record<string, CanaryQueueCleanupLike>,
+): Promise<void> {
+  await Promise.all(
+    Object.values(queues).map(async (q) => {
+      await q.pause().catch(() => undefined);
+      await q.drain(true).catch(() => undefined);
+      await q.obliterate({ force: true }).catch(() => undefined);
+    }),
+  );
+}
+
+/**
+ * Transitions any non-terminal (`draft` / `repairing`) rows for `batchId` to
+ * `'retired'` with transition reason `'canary_timeout'` (or provided reason).
+ */
+export async function retireStrandedCanaryQuestions(params: {
+  dbPool: Pick<Pool, 'query'>;
+  batchId: string;
+  reason?: string;
+}): Promise<string[]> {
+  const reason = params.reason ?? 'canary_timeout';
+  const res = await params.dbPool.query<{ id: string }>(
+    `WITH cfg AS (
+       SELECT set_config('jeelab.transition_reason', $1, true)
+     )
+     UPDATE public.questions q
+     SET status = 'retired'
+     FROM cfg
+     WHERE q.batch_id = $2
+       AND q.status IN ('draft', 'repairing')
+     RETURNING q.id`,
+    [reason, params.batchId],
+  );
+  return res.rows.map((row) => row.id);
+}
+
 export async function runCanary(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const opts = parseCanaryCliOptions(argv);
   if (opts.help) {
@@ -639,6 +686,8 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
   const prefix = `jeelab_canary_${batchId.slice(0, 8)}`;
   let queues: PipelineQueueMap | null = null;
   let workerPool: ReturnType<typeof createPipelineWorkers> | null = null;
+  let workerPoolClosed = false;
+  let queuesClosed = false;
 
   const abortController = new AbortController();
   const handleSignal = (sig: NodeJS.Signals) => {
@@ -681,6 +730,7 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
       },
       perQuestionMaxTokens: env.PER_QUESTION_MAX_TOKENS,
       perQuestionMaxCostUsd,
+      perQuestionMaxDurationMs: env.PER_QUESTION_MAX_DURATION_MS,
       minQualityScore: opts.minQualityScore,
       onQuestionPublished: (res) => {
         terminalQuestions.add(res.questionId);
@@ -697,6 +747,7 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
       redisUrl: env.REDIS_URL,
       prefix,
       handlers,
+      defaultConcurrency: env.PIPELINE_WORKER_CONCURRENCY,
     });
 
     for (const [stage, worker] of Object.entries(workerPool.workers)) {
@@ -721,8 +772,22 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
       maxFailureRate: opts.maxFailureRate,
     });
 
+    const balancedAllCycle: readonly SubBranch[] = [
+      'physics',
+      'math',
+      'physical_chem',
+      'physics',
+      'math',
+      'organic_chem',
+      'physics',
+      'math',
+      'inorganic_chem',
+    ];
     const jobs = Array.from({ length: opts.count }, (_, idx) => {
-      const subBranch = opts.subBranches[idx % opts.subBranches.length]!;
+      const subBranch =
+        opts.subBranches.length === 5
+          ? balancedAllCycle[idx % balancedAllCycle.length]!
+          : opts.subBranches[idx % opts.subBranches.length]!;
       return {
         batchId,
         questionId: randomUUID(),
@@ -751,8 +816,36 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
 
     await new Promise((r) => setTimeout(r, 200));
 
-    if (settlement.timedOut) {
-      console.error(`[canary] Timed out after ${opts.timeoutMs}ms waiting for batch ${batchId}`);
+    if (settlement.timedOut || settlement.aborted) {
+      if (settlement.timedOut) {
+        console.error(`[canary] Timed out after ${opts.timeoutMs}ms waiting for batch ${batchId}`);
+      }
+      if (workerPool && !workerPoolClosed) {
+        await Promise.race([
+          workerPool.close(true).catch((err) => {
+            console.error('[canary] Error force-closing worker pool:', err);
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+        ]);
+        workerPoolClosed = true;
+      }
+      if (queues && !queuesClosed) {
+        await drainCanaryQueues(queues);
+        await closePipelineQueues(queues).catch((err) => {
+          console.error('[canary] Error closing BullMQ queues:', err);
+        });
+        queuesClosed = true;
+      }
+      const retiredIds = await retireStrandedCanaryQuestions({
+        dbPool,
+        batchId,
+        reason: settlement.timedOut ? 'canary_timeout' : 'canary_aborted',
+      });
+      if (retiredIds.length > 0) {
+        console.warn(
+          `[canary] Retired ${retiredIds.length} stranded question(s) in batch ${batchId} with reason="canary_timeout"`,
+        );
+      }
     }
 
     const report = await printCanaryReport({
@@ -770,20 +863,13 @@ export async function runCanary(argv: readonly string[] = process.argv.slice(2))
     process.off('SIGINT', handleSignal);
     process.off('SIGTERM', handleSignal);
 
-    if (workerPool) {
+    if (workerPool && !workerPoolClosed) {
       await workerPool.close().catch((err) => {
         console.error('[canary] Error closing worker pool:', err);
       });
     }
-    if (queues) {
-      await Promise.all(
-        Object.values(queues).map((q) =>
-          q
-            .resume()
-            .catch(() => undefined)
-            .then(() => q.obliterate({ force: true }).catch(() => undefined)),
-        ),
-      );
+    if (queues && !queuesClosed) {
+      await drainCanaryQueues(queues);
       await closePipelineQueues(queues).catch((err) => {
         console.error('[canary] Error closing BullMQ queues:', err);
       });

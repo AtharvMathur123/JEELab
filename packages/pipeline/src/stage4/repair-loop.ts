@@ -16,6 +16,7 @@ import { isTransientError } from '../config/queues.js';
 import {
   QuestionBudgetExceededError,
   QuestionCostTracker,
+  QuestionDeadlineExceededError,
 } from '../llm/cost-tracker.js';
 import type {
   PipelineProviders,
@@ -25,7 +26,10 @@ import type { SqlQueryable } from '../stage1/atomic-concept-sampler.js';
 import { RagFactCheckError } from '../stage2/rag-fact-worker.js';
 import { RdkitVerificationError } from '../stage2/rdkit-worker.js';
 import { SympyVerificationError } from '../stage2/sympy-worker.js';
-import { DiagramSynthesisError } from '../stage3/diagram-synthesizer.js';
+import {
+  DiagramSynthesisError,
+  isNonEmptyDiagramPrimitives,
+} from '../stage3/diagram-synthesizer.js';
 import { VlmConsistencyGateError } from '../stage3/vlm-consistency-gate.js';
 import {
   AntiWrongPhysicsError,
@@ -51,6 +55,8 @@ export interface RepairVerificationContext {
   readonly questionId: string;
   readonly attempt: number;
   readonly draft: QuestionDraft;
+  readonly previousDraft?: QuestionDraft;
+  readonly failureStage?: string;
   readonly updatedVerificationSpec?: VerificationModelSpec;
   readonly repairSummary: string;
   readonly costTracker: QuestionCostTracker;
@@ -117,6 +123,9 @@ export interface RunRepairLoopInput {
   initialDraft: QuestionDraft;
   initialStatus?: QuestionStatus;
   initialFailure: RepairFeedback | unknown;
+  originalModelSpec?: VerificationModelSpec | null;
+  initialDiagramPrimitives?: Record<string, unknown> | null;
+  requiresDiagram?: boolean;
   providers: Pick<PipelineProviders, 'generator'>;
   costTracker: QuestionCostTracker;
   verifyCandidate: RepairVerifierFn;
@@ -303,6 +312,8 @@ export function extractRepairFeedback(errorOrFailure: unknown): RepairFeedback {
       solverLogs: {
         pyq_similarity_score: errorOrFailure.result.pyq_similarity_score,
         duplicate_similarity_score: errorOrFailure.result.duplicate_similarity_score,
+        duplicate_rejected: !errorOrFailure.result.duplicateGateLog.passed,
+        pyq_rejected: !errorOrFailure.result.gateLog.passed,
         nearest_published_question_id:
           errorOrFailure.result.nearest_published_question_id ?? null,
       },
@@ -381,10 +392,11 @@ export function createPostgresRepairStateStore(db: SqlQueryable): RepairStateSto
              verification_script = $10,
              verification_output = $11::jsonb,
              distractors_verified = $12,
-             total_tokens_used = $13,
-             estimated_cost_usd = $14
+             difficulty = $13,
+             total_tokens_used = $14,
+             estimated_cost_usd = $15
          FROM cfg
-         WHERE q.id = $15`,
+         WHERE q.id = $16`,
         [
           params.reason,
           params.repairAttempt,
@@ -398,6 +410,7 @@ export function createPostgresRepairStateStore(db: SqlQueryable): RepairStateSto
           draft.verification_script,
           JSON.stringify(draft.verification_output),
           draft.distractors_verified,
+          draft.difficulty ?? 'medium',
           params.totalTokensUsed,
           params.estimatedCostUsd,
           params.questionId,
@@ -419,10 +432,11 @@ export function createPostgresRepairStateStore(db: SqlQueryable): RepairStateSto
              verification_script = $8,
              verification_output = $9::jsonb,
              distractors_verified = $10,
-             repair_attempts = $11,
-             total_tokens_used = $12,
-             estimated_cost_usd = $13
-         WHERE id = $14`,
+             difficulty = $11,
+             repair_attempts = $12,
+             total_tokens_used = $13,
+             estimated_cost_usd = $14
+         WHERE id = $15`,
         [
           draft.statement,
           draft.options === null ? null : JSON.stringify(draft.options),
@@ -434,6 +448,7 @@ export function createPostgresRepairStateStore(db: SqlQueryable): RepairStateSto
           draft.verification_script,
           JSON.stringify(draft.verification_output),
           draft.distractors_verified,
+          draft.difficulty ?? 'medium',
           params.repairAttempt,
           params.totalTokensUsed,
           params.estimatedCostUsd,
@@ -604,26 +619,98 @@ function buildFeedbackPromptText(feedback: RepairFeedback): string {
   return sections.join('\n\n');
 }
 
+export const MAX_SIMILARITY_REPAIR_ATTEMPTS = 1 as const;
+
+/**
+ * Returns true when a failure represents a `stage4_similarity` internal
+ * published-question duplicate rejection (`duplicate_similarity`), which should
+ * retire immediately rather than burning LLM repair tokens.
+ */
+export function isDuplicateSimilarityRejection(errorOrFailure: unknown): boolean {
+  if (errorOrFailure instanceof SimilarityGateError) {
+    return !errorOrFailure.result.duplicateGateLog.passed;
+  }
+  if (errorOrFailure && typeof errorOrFailure === 'object') {
+    const rec = errorOrFailure as {
+      failureStage?: unknown;
+      feedback?: unknown;
+      traceback?: unknown;
+      solverLogs?: unknown;
+    };
+    if (rec.failureStage !== 'stage4_similarity') {
+      return false;
+    }
+    const solverLogs =
+      rec.solverLogs && typeof rec.solverLogs === 'object'
+        ? (rec.solverLogs as Record<string, unknown>)
+        : null;
+    if (solverLogs && typeof solverLogs.duplicate_rejected === 'boolean') {
+      return solverLogs.duplicate_rejected;
+    }
+    const text = [rec.feedback, rec.traceback]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .join(' ');
+    return /internal duplicate detected/i.test(text);
+  }
+  return false;
+}
+
 /**
  * Cost-Bounded Verifier-Guided Repair Loop (Stage 4 / Section 5 Rule 5):
  * - Transitions `draft -> repairing` (and `repairing -> repairing` on retries).
  * - Checks `QuestionCostTracker` BEFORE every LLM call.
  * - Feeds exact SymPy/RDKit tracebacks, VLM visual critiques, or Dual-Solver
- *   discrepancies back into the generator for up to `3` iterations.
+ *   discrepancies back into the generator for up to `3` iterations (capped at
+ *   `1` attempt for `stage4_similarity` failures to avoid wasting 3 loops on the
+ *   same concept/chunk draw).
  * - Halts immediately and writes full logs/tracebacks to `validation_disagreements`
- *   on budget exhaustion (`QuestionBudgetExceededError`) or after 3 failed cycles.
+ *   on budget exhaustion (`QuestionBudgetExceededError`), similarity retry exhaustion,
+ *   or after 3 failed cycles.
  */
+function isRetryableRepairJsonFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const msg =
+    error instanceof Error
+      ? error.message
+      : String((error as { message?: unknown }).message ?? '');
+  return (
+    error instanceof SyntaxError ||
+    /finishReason=MAX_TOKENS|\btruncated\b|Empty(?: or spurious functionCall)? response|returned invalid JSON/i.test(
+      msg,
+    )
+  );
+}
+
+async function callRepairLlmWithSingleJsonRetry<T>(
+  fn: () => Promise<T>,
+  costTracker: QuestionCostTracker,
+  estTokens: number,
+  estCostUsd: number,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isRetryableRepairJsonFailure(err)) {
+      throw err;
+    }
+    costTracker.assertCanProceed(estTokens, estCostUsd);
+    return fn();
+  }
+}
+
 export async function runRepairLoop(
   input: RunRepairLoopInput,
 ): Promise<RepairLoopResult> {
-  const maxIterations = input.maxIterations ?? MAX_REPAIR_ATTEMPTS;
+  const configuredMaxIterations = input.maxIterations ?? MAX_REPAIR_ATTEMPTS;
   if (
-    !Number.isInteger(maxIterations) ||
-    maxIterations < 1 ||
-    maxIterations > MAX_REPAIR_ATTEMPTS
+    !Number.isInteger(configuredMaxIterations) ||
+    configuredMaxIterations < 1 ||
+    configuredMaxIterations > MAX_REPAIR_ATTEMPTS
   ) {
     throw new Error(
-      `maxIterations (${maxIterations}) must be an integer within [1, ${MAX_REPAIR_ATTEMPTS}]`,
+      `maxIterations (${configuredMaxIterations}) must be an integer within [1, ${MAX_REPAIR_ATTEMPTS}]`,
     );
   }
 
@@ -636,10 +723,50 @@ export async function runRepairLoop(
     assertValidQuestionStatusTransition(currentStatus, 'repairing');
   }
 
-  let currentDraft = QuestionDraftSchema.parse(input.initialDraft);
+  const initialRec =
+    input.initialDraft && typeof input.initialDraft === 'object'
+      ? (input.initialDraft as Record<string, unknown>)
+      : {};
+  let currentDraft = QuestionDraftSchema.parse({
+    ...initialRec,
+    difficulty:
+      typeof initialRec.difficulty === 'string' && initialRec.difficulty.trim().length > 0
+        ? initialRec.difficulty
+        : 'medium',
+  });
   let currentFeedback = extractRepairFeedback(input.initialFailure);
+  const maxIterations =
+    input.maxIterations !== undefined
+      ? configuredMaxIterations
+      : currentFeedback.failureStage === 'stage4_similarity'
+        ? Math.min(configuredMaxIterations, MAX_SIMILARITY_REPAIR_ATTEMPTS)
+        : configuredMaxIterations;
+  let similarityRepairAttempts = 0;
   let latestSpec: VerificationModelSpec | undefined;
+  let effectiveOriginalSpec: VerificationModelSpec | null =
+    input.originalModelSpec ?? null;
+  let latestDiagramPrimitives: Record<string, unknown> | null =
+    isNonEmptyDiagramPrimitives(input.initialDiagramPrimitives)
+      ? input.initialDiagramPrimitives
+      : isNonEmptyDiagramPrimitives(input.originalModelSpec?.diagram_primitives)
+        ? (input.originalModelSpec!.diagram_primitives as Record<string, unknown>)
+        : null;
   let attemptsCompleted = 0;
+
+  const isSympyDiagramBranch =
+    currentDraft.sub_branch === 'physics' ||
+    currentDraft.sub_branch === 'physical_chem' ||
+    currentDraft.sub_branch === 'math';
+  const initialHadDiagram =
+    isSympyDiagramBranch &&
+    typeof currentDraft.diagram_source === 'string' &&
+    currentDraft.diagram_source.trim().length > 0;
+  const initialHadDiagramPrimitives =
+    isSympyDiagramBranch &&
+    isNonEmptyDiagramPrimitives(input.originalModelSpec?.diagram_primitives);
+  const sympyDiagramLocked =
+    isSympyDiagramBranch &&
+    (input.requiresDiagram === true || initialHadDiagram || initialHadDiagramPrimitives);
 
   const attemptLogs: RepairAttemptLog[] = [];
   const attemptSolverHistory: Array<Record<string, unknown>> = [];
@@ -647,14 +774,16 @@ export async function runRepairLoop(
   const haltToDisagreements = async (params: {
     haltedReason: RepairHaltReason;
     failure: RepairFeedback;
-    budgetError?: QuestionBudgetExceededError;
+    budgetError?: QuestionBudgetExceededError | QuestionDeadlineExceededError;
   }): Promise<RepairLoopResult> => {
     const snap = input.costTracker.getSnapshot();
+    const isDeadlineExceeded = params.budgetError instanceof QuestionDeadlineExceededError;
     const disagreement = ValidationDisagreementSchema.parse({
       question_id: input.questionId,
       batch_id: input.batchId ?? currentDraft.batch_id ?? null,
-      failure_stage:
-        params.haltedReason === 'budget_exhausted'
+      failure_stage: isDeadlineExceeded
+        ? `deadline_exceeded:${params.failure.failureStage}`
+        : params.haltedReason === 'budget_exhausted'
           ? `budget_exhausted:${params.failure.failureStage}`
           : params.failure.failureStage,
       repair_attempts: attemptsCompleted,
@@ -704,15 +833,31 @@ export async function runRepairLoop(
     };
   };
 
+  if (
+    isDuplicateSimilarityRejection(input.initialFailure) ||
+    isDuplicateSimilarityRejection(currentFeedback)
+  ) {
+    return haltToDisagreements({
+      haltedReason: 'max_attempts_exhausted',
+      failure: currentFeedback,
+    });
+  }
+
   let attempt = 0;
   while (attempt < maxIterations) {
     attempt += 1;
+    if (currentFeedback.failureStage === 'stage4_similarity') {
+      similarityRepairAttempts += 1;
+    }
 
     // Section 5 Rule 5: check per-question cost/token cap BEFORE every LLM call
     try {
       input.costTracker.assertCanProceed(estRepairTokens, estRepairCost);
     } catch (err) {
-      if (err instanceof QuestionBudgetExceededError) {
+      if (
+        err instanceof QuestionBudgetExceededError ||
+        err instanceof QuestionDeadlineExceededError
+      ) {
         return haltToDisagreements({
           haltedReason: 'budget_exhausted',
           failure: currentFeedback,
@@ -738,33 +883,98 @@ export async function runRepairLoop(
 
     const tokensBeforeIteration = preCallSnap.totalTokensUsed;
     const costBeforeIteration = preCallSnap.estimatedCostUsd;
+    const draftBeforeAttempt = currentDraft;
+    const stageBeforeAttempt = currentFeedback.failureStage;
 
     let repairSummary = `Repair attempt ${attempt}`;
     try {
-      const repairRes = await input.providers.generator.repairDraft(
-        {
-          composition: input.composition,
-          previousDraft: currentDraft,
-          failureStage: currentFeedback.failureStage,
-          feedback: buildFeedbackPromptText(currentFeedback),
-          traceback: currentFeedback.traceback ?? null,
-          attempt,
-        },
-        {
-          questionId: input.questionId,
-          batchId: input.batchId ?? currentDraft.batch_id ?? undefined,
-          stage: `stage4_repair_attempt_${attempt}`,
-          costTracker: input.costTracker,
-          estimatedTokens: estRepairTokens,
-        },
+      const repairRes = await callRepairLlmWithSingleJsonRetry(
+        () =>
+          input.providers.generator.repairDraft(
+            {
+              composition: input.composition,
+              previousDraft: currentDraft,
+              failureStage: currentFeedback.failureStage,
+              feedback: buildFeedbackPromptText(currentFeedback),
+              traceback: currentFeedback.traceback ?? null,
+              attempt,
+              ...(effectiveOriginalSpec ? { originalModelSpec: effectiveOriginalSpec } : {}),
+              ...(sympyDiagramLocked ? { requiresDiagram: true } : {}),
+            },
+            {
+              questionId: input.questionId,
+              batchId: input.batchId ?? currentDraft.batch_id ?? undefined,
+              stage: `stage4_repair_attempt_${attempt}`,
+              costTracker: input.costTracker,
+              estimatedTokens: estRepairTokens,
+            },
+          ),
+        input.costTracker,
+        estRepairTokens,
+        estRepairCost,
       );
 
       attemptsCompleted = attempt;
-      currentDraft = normalizeDraftLatex(QuestionDraftSchema.parse(repairRes.data.draft));
+      const repairedRaw = repairRes.data.draft as unknown as Record<string, unknown>;
+      const fallbackDifficulty = currentDraft.difficulty ?? 'medium';
+      const repairedDifficulty =
+        typeof repairedRaw.difficulty === 'string' && repairedRaw.difficulty.trim().length > 0
+          ? repairedRaw.difficulty
+          : fallbackDifficulty;
+      const parsedRepairedDraft = normalizeDraftLatex(
+        QuestionDraftSchema.parse({
+          ...repairedRaw,
+          difficulty: repairedDifficulty,
+        }),
+      );
+
+      if (sympyDiagramLocked) {
+        if (repairRes.data.updatedVerificationSpec) {
+          if (
+            !isNonEmptyDiagramPrimitives(
+              repairRes.data.updatedVerificationSpec.diagram_primitives,
+            )
+          ) {
+            throw new SympyVerificationError(
+              `stage4_repair cannot strip or empty diagram_primitives on a ${currentDraft.sub_branch} question with a required or initial diagram`,
+              {
+                failureStage: 'stage4_repair_diagram_policy',
+                errorType: 'ValidationError',
+              },
+            );
+          }
+        } else if (
+          (initialHadDiagram || input.requiresDiagram === true) &&
+          !(
+            typeof parsedRepairedDraft.diagram_source === 'string' &&
+            parsedRepairedDraft.diagram_source.trim().length > 0
+          ) &&
+          !isNonEmptyDiagramPrimitives(latestDiagramPrimitives)
+        ) {
+          throw new SympyVerificationError(
+            `stage4_repair cannot null out diagram_source on a ${currentDraft.sub_branch} question with a required or initial diagram`,
+            {
+              failureStage: 'stage4_repair_diagram_policy',
+              errorType: 'ValidationError',
+            },
+          );
+        }
+      }
+
+      currentDraft = parsedRepairedDraft;
       latestSpec = repairRes.data.updatedVerificationSpec ?? latestSpec;
+      if (isNonEmptyDiagramPrimitives(latestSpec?.diagram_primitives)) {
+        latestDiagramPrimitives = latestSpec!.diagram_primitives as Record<string, unknown>;
+      }
+      if (repairRes.data.updatedVerificationSpec && !effectiveOriginalSpec) {
+        effectiveOriginalSpec = repairRes.data.updatedVerificationSpec;
+      }
       repairSummary = repairRes.data.repairSummary;
     } catch (err) {
-      if (err instanceof QuestionBudgetExceededError) {
+      if (
+        err instanceof QuestionBudgetExceededError ||
+        err instanceof QuestionDeadlineExceededError
+      ) {
         attemptsCompleted = attempt;
         return haltToDisagreements({
           haltedReason: 'budget_exhausted',
@@ -812,19 +1022,24 @@ export async function runRepairLoop(
       continue;
     }
 
-    // Re-run verifier on the repaired draft
+    // Re-run verifier on the repaired draft (full subject + VLM + Stage 4 Dual-Solver re-verification)
     let verification: RepairVerificationResult;
     try {
       verification = await input.verifyCandidate({
         questionId: input.questionId,
         attempt,
         draft: currentDraft,
+        previousDraft: draftBeforeAttempt,
+        failureStage: stageBeforeAttempt,
         updatedVerificationSpec: latestSpec,
         repairSummary,
         costTracker: input.costTracker,
       });
     } catch (err) {
-      if (err instanceof QuestionBudgetExceededError) {
+      if (
+        err instanceof QuestionBudgetExceededError ||
+        err instanceof QuestionDeadlineExceededError
+      ) {
         return haltToDisagreements({
           haltedReason: 'budget_exhausted',
           failure: currentFeedback,
@@ -910,7 +1125,13 @@ export async function runRepairLoop(
 
     currentFeedback = nextFailure;
 
-    if (attempt >= maxIterations) {
+    if (
+      attempt >= maxIterations ||
+      isDuplicateSimilarityRejection(verification.failure) ||
+      isDuplicateSimilarityRejection(nextFailure) ||
+      (nextFailure.failureStage === 'stage4_similarity' &&
+        similarityRepairAttempts >= MAX_SIMILARITY_REPAIR_ATTEMPTS)
+    ) {
       return haltToDisagreements({
         haltedReason: 'max_attempts_exhausted',
         failure: nextFailure,

@@ -42,6 +42,7 @@ export interface LlmCallContext {
   stage?: string;
   costTracker?: QuestionCostTracker;
   estimatedTokens?: number;
+  deadlineMs?: number;
 }
 
 export interface LlmResponseMetadata {
@@ -86,8 +87,10 @@ export interface VerificationModelSpec {
   modeling_notes: string;
 }
 
-export interface GenerateModelInput {
+export interface GenerateModelInput extends TargetAnswerLayout {
   composition: IdeationComposition;
+  recentPublishedStems?: readonly string[];
+  requiresDiagram?: boolean;
 }
 
 export const ANSWER_OPTION_KEYS = ['A', 'B', 'C', 'D'] as const;
@@ -262,10 +265,12 @@ export interface WrapProseInput extends TargetAnswerLayout {
   modelSpec: VerificationModelSpec;
   sandboxOutput: Record<string, unknown>;
   diagramSvg?: string | null;
+  requiresDiagram?: boolean;
 }
 
 export interface GenerateRagQuestionInput extends TargetAnswerLayout {
   composition: IdeationComposition;
+  recentPublishedStems?: readonly string[];
 }
 
 export interface RepairDraftInput {
@@ -275,6 +280,335 @@ export interface RepairDraftInput {
   feedback: string;
   traceback?: string | null;
   attempt: number;
+  originalModelSpec?: VerificationModelSpec | null;
+  requiresDiagram?: boolean;
+}
+
+export interface SynthesizeDiagramPrimitivesInput {
+  composition?: IdeationComposition | null;
+  draft: QuestionDraft;
+  modelSpec?: VerificationModelSpec | null;
+}
+
+export interface RepairDiagramPrimitivesInput {
+  draft: QuestionDraft;
+  modelSpec?: Pick<VerificationModelSpec, 'modeling_notes' | 'diagram_primitives'> | null;
+  previousPrimitives?: Record<string, unknown> | null;
+  feedback: string;
+  issues?: readonly string[] | null;
+  attempt: number;
+}
+
+export interface DiagramPrimitivesPayload {
+  width?: number;
+  height?: number;
+  viewBox?: string | [number, number, number, number];
+  title?: string;
+  background?: string;
+  primitives: Array<Record<string, unknown>>;
+}
+
+export interface VerifiedOptionKeyMap {
+  readonly options?: Record<string, unknown>;
+  readonly correct_keys?: string[] | Record<string, string | string[] | number>;
+  readonly isSandboxVerified: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function formatVerifiedOptionValue(value: unknown): unknown {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (isPlainRecord(value)) {
+    if (typeof value.expr === 'string' && value.expr.trim().length > 0) {
+      return value.expr;
+    }
+    if (typeof value.str === 'string' && value.str.trim().length > 0) {
+      return value.str;
+    }
+    if (typeof value.latex === 'string' && value.latex.trim().length > 0) {
+      return value.latex;
+    }
+    if (typeof value.canonical_smiles === 'string' && value.canonical_smiles.trim().length > 0) {
+      return value.canonical_smiles;
+    }
+  }
+  return value;
+}
+
+function formatVerifiedOptionsMap(rawOptions: Record<string, unknown>): Record<string, unknown> {
+  if ('left' in rawOptions && 'right' in rawOptions) {
+    const out: Record<string, unknown> = {};
+    if (isPlainRecord(rawOptions.left)) {
+      out.left = Object.fromEntries(
+        Object.entries(rawOptions.left).map(([k, v]) => [k, formatVerifiedOptionValue(v)]),
+      );
+    }
+    if (isPlainRecord(rawOptions.right)) {
+      out.right = Object.fromEntries(
+        Object.entries(rawOptions.right).map(([k, v]) => [k, formatVerifiedOptionValue(v)]),
+      );
+    }
+    return out;
+  }
+  return Object.fromEntries(
+    Object.entries(rawOptions).map(([k, v]) => [k, formatVerifiedOptionValue(v)]),
+  );
+}
+
+function resolveRdkitVerifiedCorrectKeys(
+  rdkitPayload: VerificationModelSpec['rdkit_payload'],
+  optionsValidation: Record<string, unknown> | null,
+): string[] | undefined {
+  if (!rdkitPayload?.correct_answer_smiles) {
+    return undefined;
+  }
+  const targets = Array.isArray(rdkitPayload.correct_answer_smiles)
+    ? rdkitPayload.correct_answer_smiles
+    : [rdkitPayload.correct_answer_smiles];
+  const targetSet = new Set(targets.map((s) => s.trim()).filter((s) => s.length > 0));
+  if (targetSet.size === 0) {
+    return undefined;
+  }
+
+  const matchedKeys: string[] = [];
+  if (optionsValidation && isPlainRecord(optionsValidation.options)) {
+    const analyzed = optionsValidation.options;
+    // Match against raw options_smiles strings first, and canonical_smiles if direct canonical match exists
+    for (const [key, summary] of Object.entries(analyzed)) {
+      const rawSmi = rdkitPayload.options_smiles?.[key]?.trim();
+      const canonSmi =
+        isPlainRecord(summary) && typeof summary.canonical_smiles === 'string'
+          ? summary.canonical_smiles.trim()
+          : undefined;
+      if ((rawSmi && targetSet.has(rawSmi)) || (canonSmi && targetSet.has(canonSmi))) {
+        if (!matchedKeys.includes(key)) {
+          matchedKeys.push(key);
+        }
+      }
+    }
+    if (matchedKeys.length > 0) {
+      return matchedKeys;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Extracts the exact verified `options` key-to-value map and `correct_keys`
+ * from SymPy/RDKit `sandboxOutput` or `verification_output` (falling back to
+ * `modelSpec` option previews only when `sandboxOutput` omits `options`), so
+ * `stage2_prose_wrap` and `stage4_repair` lock option letters 1-to-1.
+ */
+export function extractVerifiedOptionKeyMap(params: {
+  questionType?: QuestionType;
+  sandboxOutput?: Record<string, unknown> | null;
+  verificationOutput?: Record<string, unknown> | null;
+  modelSpec?: VerificationModelSpec | null;
+}): VerifiedOptionKeyMap | null {
+  if (params.questionType === 'numerical') {
+    return null;
+  }
+  const vo = params.sandboxOutput ?? params.verificationOutput ?? null;
+  const spec = params.modelSpec ?? null;
+
+  let optionsMap: Record<string, unknown> | undefined;
+  let correctKeys: string[] | Record<string, string | string[] | number> | undefined;
+  let hasSandboxOptions = false;
+  let hasSandboxCorrectKeys = false;
+
+  if (vo && isPlainRecord(vo.options) && Object.keys(vo.options).length > 0) {
+    optionsMap = formatVerifiedOptionsMap(vo.options);
+    hasSandboxOptions = true;
+  } else if (
+    vo &&
+    isPlainRecord(vo.options_validation) &&
+    isPlainRecord(vo.options_validation.options) &&
+    Object.keys(vo.options_validation.options).length > 0
+  ) {
+    const combined: Record<string, unknown> = {};
+    for (const [key, summary] of Object.entries(vo.options_validation.options)) {
+      combined[key] =
+        spec?.rdkit_payload?.options_smiles?.[key] ?? formatVerifiedOptionValue(summary);
+    }
+    optionsMap = combined;
+    hasSandboxOptions = true;
+  } else if (
+    spec?.options_preview &&
+    isPlainRecord(spec.options_preview) &&
+    !('sub_questions' in spec.options_preview) &&
+    Object.keys(spec.options_preview).length > 0
+  ) {
+    optionsMap = formatVerifiedOptionsMap(spec.options_preview);
+  } else if (
+    spec?.rdkit_payload?.options_smiles &&
+    Object.keys(spec.rdkit_payload.options_smiles).length > 0
+  ) {
+    optionsMap = { ...spec.rdkit_payload.options_smiles };
+  }
+
+  if (vo && Array.isArray(vo.correct_keys)) {
+    const keys = vo.correct_keys
+      .map((k) => String(k).trim())
+      .filter((k) => k.length > 0);
+    if (keys.length > 0) {
+      correctKeys = keys;
+      hasSandboxCorrectKeys = true;
+    }
+  } else if (vo && isPlainRecord(vo.correct_keys) && Object.keys(vo.correct_keys).length > 0) {
+    correctKeys = Object.fromEntries(
+      Object.entries(vo.correct_keys).map(([k, v]) => [
+        k.trim(),
+        Array.isArray(v)
+          ? v.map((item) => String(item).trim()).filter((item) => item.length > 0)
+          : typeof v === 'number' && Number.isFinite(v)
+            ? v
+            : String(v).trim(),
+      ]),
+    );
+    hasSandboxCorrectKeys = true;
+  } else if (vo && isPlainRecord(vo.options_validation) && spec?.rdkit_payload) {
+    const matched = resolveRdkitVerifiedCorrectKeys(
+      spec.rdkit_payload,
+      vo.options_validation,
+    );
+    if (matched && matched.length > 0) {
+      correctKeys = matched;
+      hasSandboxCorrectKeys = true;
+    }
+  }
+
+  if (!optionsMap && !correctKeys) {
+    return null;
+  }
+
+  return {
+    ...(optionsMap ? { options: optionsMap } : {}),
+    ...(correctKeys ? { correct_keys: correctKeys } : {}),
+    isSandboxVerified: hasSandboxOptions || hasSandboxCorrectKeys,
+  };
+}
+
+/**
+ * Derives a locked `TargetAnswerLayout` directly from sandbox-verified
+ * `correct_keys` when available so downstream prose wrapping never contradicts
+ * `verification_output` with a mismatched randomly rolled key.
+ */
+export function deriveTargetLayoutFromOptionKeyMap(
+  questionType: QuestionType,
+  optionKeyMap: VerifiedOptionKeyMap | null | undefined,
+): TargetAnswerLayout | null {
+  if (!optionKeyMap?.isSandboxVerified || !optionKeyMap.correct_keys) {
+    return null;
+  }
+
+  if (questionType === 'paragraph') {
+    if (Array.isArray(optionKeyMap.correct_keys)) {
+      return null;
+    }
+    const targetSubQuestionKeys: Record<string, AnswerOptionKey> = {};
+    for (const [subId, rawVal] of Object.entries(optionKeyMap.correct_keys)) {
+      const trimmedId = subId.trim();
+      if (!trimmedId || typeof rawVal !== 'string') {
+        continue;
+      }
+      const trimmedKey = rawVal.trim();
+      if (SINGLE_KEY_SET.has(trimmedKey)) {
+        targetSubQuestionKeys[trimmedId] = trimmedKey as AnswerOptionKey;
+      }
+    }
+    return Object.keys(targetSubQuestionKeys).length > 0
+      ? { targetSubQuestionKeys }
+      : null;
+  }
+
+  if (!Array.isArray(optionKeyMap.correct_keys)) {
+    return null;
+  }
+  const validKeys = optionKeyMap.correct_keys.filter((k): k is AnswerOptionKey =>
+    SINGLE_KEY_SET.has(k),
+  );
+  if (validKeys.length === 0) {
+    return null;
+  }
+
+  if (questionType === 'single_choice' || questionType === 'match_list') {
+    return { targetCorrectKey: validKeys[0]! };
+  }
+  if (questionType === 'multi_correct') {
+    return { targetCorrectKeys: validKeys };
+  }
+  return null;
+}
+
+/**
+ * For `question_type === 'paragraph'`, validates that `draft.correct_answer`
+ * strictly matches `draft.verification_output.correct_keys` when present as a
+ * non-empty map. Returns a descriptive error string on mismatch, or `null`.
+ */
+export function getParagraphCorrectAnswerMismatch(
+  draft: Pick<QuestionDraft, 'question_type' | 'correct_answer' | 'verification_output'>,
+): string | null {
+  if (draft.question_type !== 'paragraph') {
+    return null;
+  }
+  const vo = draft.verification_output;
+  if (!isPlainRecord(vo) || !isPlainRecord(vo.correct_keys)) {
+    return null;
+  }
+  const expectedMap = vo.correct_keys;
+  const expectedKeys = Object.keys(expectedMap);
+  if (expectedKeys.length === 0) {
+    return null;
+  }
+  if (!isPlainRecord(draft.correct_answer)) {
+    return `Paragraph draft correct_answer (${JSON.stringify(draft.correct_answer)}) must be an object matching verification_output.correct_keys (${JSON.stringify(expectedMap)})`;
+  }
+
+  const actualMap = draft.correct_answer;
+  const actualKeys = Object.keys(actualMap);
+  if (
+    actualKeys.length !== expectedKeys.length ||
+    !expectedKeys.every((k) => Object.prototype.hasOwnProperty.call(actualMap, k))
+  ) {
+    return `Paragraph draft correct_answer keys (${JSON.stringify([...actualKeys].sort())}) mismatch verification_output.correct_keys (${JSON.stringify([...expectedKeys].sort())})`;
+  }
+
+  for (const subId of expectedKeys) {
+    const expectedVal = expectedMap[subId];
+    const actualVal = actualMap[subId];
+    if (Array.isArray(expectedVal)) {
+      const expArr = expectedVal.map((v) => String(v).trim()).sort();
+      const actArr = Array.isArray(actualVal)
+        ? actualVal.map((v) => String(v).trim()).sort()
+        : null;
+      if (
+        !actArr ||
+        actArr.length !== expArr.length ||
+        !expArr.every((v, idx) => v === actArr[idx])
+      ) {
+        return `Paragraph draft correct_answer[${JSON.stringify(subId)}] (${JSON.stringify(actualVal)}) mismatches verification_output.correct_keys[${JSON.stringify(subId)}] (${JSON.stringify(expectedVal)})`;
+      }
+      continue;
+    }
+    if (typeof expectedVal === 'number' && Number.isFinite(expectedVal)) {
+      if (typeof actualVal !== 'number' || Math.abs(actualVal - expectedVal) > 1e-6) {
+        return `Paragraph draft correct_answer[${JSON.stringify(subId)}] (${JSON.stringify(actualVal)}) mismatches verification_output.correct_keys[${JSON.stringify(subId)}] (${JSON.stringify(expectedVal)})`;
+      }
+      continue;
+    }
+    const expStr = String(expectedVal ?? '').trim();
+    const actStr = typeof actualVal === 'string' ? actualVal.trim() : String(actualVal ?? '').trim();
+    if (actStr !== expStr) {
+      return `Paragraph draft correct_answer[${JSON.stringify(subId)}] (${JSON.stringify(actualVal)}) mismatches verification_output.correct_keys[${JSON.stringify(subId)}] (${JSON.stringify(expectedVal)})`;
+    }
+  }
+
+  return null;
 }
 
 export interface RepairedDraftPayload {
@@ -345,6 +679,14 @@ export interface GeneratorLlmProvider {
     input: RepairDraftInput,
     ctx?: LlmCallContext,
   ): Promise<LlmResponse<RepairedDraftPayload>>;
+  synthesizeDiagramPrimitives?(
+    input: SynthesizeDiagramPrimitivesInput,
+    ctx?: LlmCallContext,
+  ): Promise<LlmResponse<DiagramPrimitivesPayload>>;
+  repairDiagramPrimitives?(
+    input: RepairDiagramPrimitivesInput,
+    ctx?: LlmCallContext,
+  ): Promise<LlmResponse<DiagramPrimitivesPayload>>;
 }
 
 export interface SolverLlmProvider {

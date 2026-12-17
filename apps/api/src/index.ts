@@ -50,6 +50,7 @@ import {
   registerSubmissionRoutes,
   type SubmissionRoutesDeps,
 } from './routes/submissions.js';
+import { registerTestRoutes, type TestsRoutesDeps } from './routes/tests.js';
 import {
   AuthService,
   extractBearerToken,
@@ -77,6 +78,7 @@ import {
   stripOptionMisconceptions,
 } from './services/question.service.js';
 import { StatsService } from './services/stats.service.js';
+import { MockTestsService } from './services/tests.service.js';
 
 export {
   AppError,
@@ -86,6 +88,7 @@ export {
   FlagService,
   ForbiddenError,
   GradingService,
+  MockTestsService,
   NotFoundError,
   QuestionService,
   StatsRefreshJob,
@@ -114,6 +117,7 @@ export {
   registerRateLimitPlugin,
   registerStatsRoutes,
   registerSubmissionRoutes,
+  registerTestRoutes,
   resolveBffPostgresRole,
   signSessionToken,
   stripOptionMisconceptions,
@@ -143,6 +147,7 @@ export type {
   SubQuestionGradeBreakdown,
   SubmissionRoutesDeps,
   SupabaseTokenRemoteVerifier,
+  TestsRoutesDeps,
   VerifiedSessionClaims,
   VerifiedSupabaseJwt,
 };

@@ -17,11 +17,19 @@ import {
 } from '@jeelab/sandbox-orchestrator';
 import type { QuestionCostTracker } from '../llm/cost-tracker.js';
 import {
+  deriveTargetLayoutFromOptionKeyMap,
+  extractVerifiedOptionKeyMap,
+  getParagraphCorrectAnswerMismatch,
   rollTargetAnswerLayout,
   type LlmResponseMetadata,
   type PipelineProviders,
+  type TargetAnswerLayout,
   type VerificationModelSpec,
 } from '../llm/provider.js';
+import {
+  isNonEmptyDiagramPrimitives,
+  requiresQuestionDiagram,
+} from '../stage3/diagram-synthesizer.js';
 import { normalizeDraftLatex } from '../stage4/structural-validator.js';
 
 export class SympyVerificationError extends Error {
@@ -54,11 +62,14 @@ export interface SympyWorkerInput {
   costTracker?: QuestionCostTracker;
   runSympySandbox?: typeof runSympySandbox;
   sandboxOptions?: SandboxExecutionOptions;
+  recentPublishedStems?: readonly string[];
 }
 
 export interface SympyWorkerResult {
   readonly route: 'sympy';
   readonly usedPythonSandbox: true;
+  readonly requiresDiagram?: boolean;
+  readonly hasDiagramPrimitives?: boolean;
   readonly draft: QuestionDraft;
   readonly modelSpec: VerificationModelSpec;
   readonly sandboxOutput: Extract<SympySandboxExecutionResult, { ok: true }>;
@@ -236,7 +247,7 @@ export function normalizeSympyOptionsForSandbox(
 function isRenderableDiagramPrimitives(
   value: Record<string, unknown> | undefined,
 ): value is Record<string, unknown> {
-  return Boolean(value && Array.isArray(value.primitives));
+  return isNonEmptyDiagramPrimitives(value);
 }
 
 function assertDeclaredConstantsPreserved(
@@ -256,6 +267,62 @@ function assertDeclaredConstantsPreserved(
         `Wrapped draft mutated declared constant "${name}": expected ${expectedVal}, got ${actualVal}`,
         { failureStage: 'stage2_prose_consistency', errorType: 'PhysicalConstantError' },
       );
+    }
+  }
+}
+
+function assertVerifiedOptionKeysPreserved(
+  questionType: QuestionDraft['question_type'],
+  lockedLayout: TargetAnswerLayout | null,
+  actualCorrectAnswer: QuestionDraft['correct_answer'],
+): void {
+  if (!lockedLayout) {
+    return;
+  }
+  if (
+    (questionType === 'single_choice' ||
+      (questionType === 'match_list' && typeof actualCorrectAnswer === 'string')) &&
+    lockedLayout.targetCorrectKey
+  ) {
+    if (actualCorrectAnswer !== lockedLayout.targetCorrectKey) {
+      throw new SympyVerificationError(
+        `Wrapped draft re-lettered correct_answer to "${String(actualCorrectAnswer)}" instead of SymPy-verified option key "${lockedLayout.targetCorrectKey}"`,
+        { failureStage: 'stage2_prose_consistency', errorType: 'DistractorEquivalenceError' },
+      );
+    }
+    return;
+  }
+  if (questionType === 'multi_correct' && lockedLayout.targetCorrectKeys) {
+    const expectedSorted = [...lockedLayout.targetCorrectKeys].sort();
+    const actualSorted = Array.isArray(actualCorrectAnswer)
+      ? [...actualCorrectAnswer].map((k) => String(k).trim()).sort()
+      : [];
+    const same =
+      expectedSorted.length === actualSorted.length &&
+      expectedSorted.every((k, idx) => k === actualSorted[idx]);
+    if (!same) {
+      throw new SympyVerificationError(
+        `Wrapped draft correct_answer (${JSON.stringify(actualCorrectAnswer)}) mismatches SymPy-verified correct_keys (${JSON.stringify(expectedSorted)})`,
+        { failureStage: 'stage2_prose_consistency', errorType: 'DistractorEquivalenceError' },
+      );
+    }
+    return;
+  }
+  if (questionType === 'paragraph' && lockedLayout.targetSubQuestionKeys) {
+    const actualObj =
+      actualCorrectAnswer &&
+      typeof actualCorrectAnswer === 'object' &&
+      !Array.isArray(actualCorrectAnswer)
+        ? (actualCorrectAnswer as Record<string, unknown>)
+        : null;
+    for (const [subId, expectedKey] of Object.entries(lockedLayout.targetSubQuestionKeys)) {
+      const actualKey = actualObj ? String(actualObj[subId] ?? '').trim() : '';
+      if (actualKey !== expectedKey) {
+        throw new SympyVerificationError(
+          `Wrapped paragraph draft correct_answer[${JSON.stringify(subId)}] ("${actualKey}") mismatches SymPy-verified key "${expectedKey}"`,
+          { failureStage: 'stage2_prose_consistency', errorType: 'DistractorEquivalenceError' },
+        );
+      }
     }
   }
 }
@@ -359,10 +426,32 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     });
   }
 
-  // Roll uniform target answer key(s) so prose options are not biased toward 'A'
-  const answerLayout = rollTargetAnswerLayout({
+  const rawSandboxRecord = rawSandboxResult as unknown as Record<string, unknown>;
+  const verifiedOptionKeyMap = extractVerifiedOptionKeyMap({
     questionType: modelSpec.question_type,
+    sandboxOutput: rawSandboxRecord,
     modelSpec,
+  });
+  // Lock prose option letters 1-to-1 to SymPy-verified keys when available;
+  // only roll a fresh layout when the sandbox output had no keyed options/answers.
+  const lockedLayout = deriveTargetLayoutFromOptionKeyMap(
+    modelSpec.question_type,
+    verifiedOptionKeyMap,
+  );
+  const answerLayout =
+    lockedLayout ??
+    rollTargetAnswerLayout({
+      questionType: modelSpec.question_type,
+      modelSpec,
+    });
+
+  const hasDiagramPrimitives = isRenderableDiagramPrimitives(modelSpec.diagram_primitives);
+  const requiresDiagram = requiresQuestionDiagram({
+    questionId: composition.questionId,
+    sub_branch: composition.sub_branch,
+    chapter: composition.chapter,
+    composition,
+    modelingNotes: modelSpec.modeling_notes,
   });
 
   // Prose wrapping ONLY after sandbox passes with verified distractors, constants & tolerance
@@ -370,8 +459,9 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     {
       composition,
       modelSpec,
-      sandboxOutput: rawSandboxResult as unknown as Record<string, unknown>,
+      sandboxOutput: rawSandboxRecord,
       diagramSvg: rawSandboxResult.diagram_svg ?? null,
+      requiresDiagram,
       ...answerLayout,
     },
     {
@@ -382,7 +472,21 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
     },
   );
 
-  const draft = normalizeDraftLatex(QuestionDraftSchema.parse(proseRes.data));
+  const mergedVerificationOutput: Record<string, unknown> = {
+    ...(proseRes.data.verification_output ?? {}),
+    ...(rawSandboxResult.options !== undefined ? { options: rawSandboxResult.options } : {}),
+    ...(rawSandboxResult.correct_keys !== undefined
+      ? { correct_keys: rawSandboxResult.correct_keys }
+      : {}),
+  };
+
+  const draft = normalizeDraftLatex(
+    QuestionDraftSchema.parse({
+      ...proseRes.data,
+      verification_output: mergedVerificationOutput,
+      diagram_source: rawSandboxResult.diagram_svg ?? proseRes.data.diagram_source ?? null,
+    }),
+  );
   if (draft.verification_route !== 'sympy') {
     throw new SympyVerificationError(
       `Wrapped draft verification_route "${draft.verification_route}" does not match "sympy"`,
@@ -398,6 +502,14 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
 
   const verifiedConstants = rawSandboxResult.declared_constants ?? modelSpec.declared_constants;
   assertDeclaredConstantsPreserved(verifiedConstants, draft.declared_constants);
+  assertVerifiedOptionKeysPreserved(draft.question_type, lockedLayout, draft.correct_answer);
+  const paragraphMismatch = getParagraphCorrectAnswerMismatch(draft);
+  if (paragraphMismatch) {
+    throw new SympyVerificationError(paragraphMismatch, {
+      failureStage: 'stage2_prose_consistency',
+      errorType: 'DistractorEquivalenceError',
+    });
+  }
 
   if (draft.question_type === 'numerical' && rawSandboxResult.numerical_tolerance) {
     const tol = rawSandboxResult.numerical_tolerance;
@@ -434,6 +546,8 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
       tolerance_verified: rawSandboxResult.tolerance_verified ?? true,
       sanity_verified: rawSandboxResult.sanity_verified ?? true,
       container_name: rawSandboxResult.containerName,
+      requires_diagram: requiresDiagram,
+      has_diagram_primitives: hasDiagramPrimitives,
       generator_model: params.modelMeta?.model ?? params.providers.generator.model,
     },
   });
@@ -441,6 +555,8 @@ export async function executeSympyModelVerificationAndWrapProse(params: {
   return {
     route: 'sympy',
     usedPythonSandbox: true,
+    requiresDiagram,
+    hasDiagramPrimitives,
     draft,
     modelSpec,
     sandboxOutput: rawSandboxResult,
@@ -467,9 +583,22 @@ export async function runSympyWorker(input: SympyWorkerInput): Promise<SympyWork
     );
   }
 
+  const requiresDiagram = requiresQuestionDiagram({
+    questionId: composition.questionId,
+    sub_branch: composition.sub_branch,
+    chapter: composition.chapter,
+    composition,
+  });
+
   // 1. Code-first modeling (NO prose written yet)
   const modelRes = await input.providers.generator.generateVerificationModel(
-    { composition },
+    {
+      composition,
+      requiresDiagram,
+      ...(input.recentPublishedStems && input.recentPublishedStems.length > 0
+        ? { recentPublishedStems: input.recentPublishedStems }
+        : {}),
+    },
     {
       questionId: composition.questionId,
       batchId: composition.batchId,

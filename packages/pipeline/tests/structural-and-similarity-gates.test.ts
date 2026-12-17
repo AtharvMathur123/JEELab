@@ -25,6 +25,7 @@ import {
   checkBalancedLatex,
   normalizeDraftLatex,
   normalizeLatexDelimiters,
+  sanitizeBareTextModeLatex,
   validateQuestionStructure,
 } from '../src/stage4/structural-validator.js';
 import { createMockQuestionDraft } from './helpers/mock-factories.js';
@@ -240,8 +241,8 @@ describe('Task 3.7 (structural): Stage 4 Structural Validator', () => {
   });
 });
 
-describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling', () => {
-  it('embeds via gemini-embedding-001 (1536 dims) through @google/genai, passes below 0.78 ceiling, and writes gate logs', async () => {
+describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.85 PYQ Ceiling', () => {
+  it('embeds via gemini-embedding-001 (1536 dims) through @google/genai, passes below 0.85 ceiling, and writes gate logs', async () => {
     const questionId = randomUUID();
     const draft = createMockQuestionDraft();
     const pyqBasis = createBasisVector(0);
@@ -312,7 +313,7 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
     expect(() => assertSimilarityGatePassed(out)).not.toThrow();
   });
 
-  it('allows exact 0.78 boundary and auto-rejects any draft with pyq_similarity_score > 0.78', async () => {
+  it('allows exact 0.85 boundary (including 0.78-0.84 stylistic alignment) and auto-rejects any draft with pyq_similarity_score > 0.85', async () => {
     const pyqVec = createBasisVector(0);
     const dataSource = createInMemorySimilarityDataSource({
       pyqEmbeddings: [pyqVec],
@@ -320,9 +321,22 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
     });
     const draft = createMockQuestionDraft();
 
-    // Boundary 0.78 passes
+    // 0.82 stylistic alignment passes under 0.85 ceiling
+    const stylisticProviders = createMockProviders({
+      embedText: () => createTargetCosineVector(0.82, 0, 1),
+    });
+    const passStylistic = await runSimilarityGate({
+      questionId: randomUUID(),
+      draft,
+      dataSource,
+      providers: stylisticProviders,
+    });
+    expect(passStylistic.pyq_similarity_score).toBe(0.82);
+    expect(passStylistic.passed).toBe(true);
+
+    // Boundary 0.85 passes
     const atCeilingProviders = createMockProviders({
-      embedText: () => createTargetCosineVector(0.78, 0, 1),
+      embedText: () => createTargetCosineVector(0.85, 0, 1),
     });
     const passAtCeiling = await runSimilarityGate({
       questionId: randomUUID(),
@@ -330,12 +344,12 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
       dataSource,
       providers: atCeilingProviders,
     });
-    expect(passAtCeiling.pyq_similarity_score).toBe(0.78);
+    expect(passAtCeiling.pyq_similarity_score).toBe(0.85);
     expect(passAtCeiling.passed).toBe(true);
 
-    // 0.79 (> 0.78) auto-rejects
+    // 0.86 (> 0.85) auto-rejects
     const overCeilingProviders = createMockProviders({
-      embedText: () => createTargetCosineVector(0.79, 0, 1),
+      embedText: () => createTargetCosineVector(0.86, 0, 1),
     });
     const rejectOverCeiling = await runSimilarityGate({
       questionId: randomUUID(),
@@ -343,22 +357,72 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
       dataSource,
       providers: overCeilingProviders,
     });
-    expect(rejectOverCeiling.pyq_similarity_score).toBe(0.79);
+    expect(rejectOverCeiling.pyq_similarity_score).toBe(0.86);
     expect(rejectOverCeiling.passed).toBe(false);
     expect(rejectOverCeiling.gateLog.passed).toBe(false);
-    expect(rejectOverCeiling.rejection_reason).toContain('0.78');
+    expect(rejectOverCeiling.rejection_reason).toContain('0.85');
     expect(() => assertSimilarityGatePassed(rejectOverCeiling)).toThrow(SimilarityGateError);
 
-    // Cannot weaken ceiling above 0.78
+    // Cannot weaken ceiling above 0.85
     await expect(
       runSimilarityGate({
         questionId: randomUUID(),
         draft,
         dataSource,
         providers: overCeilingProviders,
-        pyqSimilarityCeiling: 0.85,
+        pyqSimilarityCeiling: 0.9,
       }),
-    ).rejects.toThrow(/0\.78/);
+    ).rejects.toThrow(/0\.85/);
+  });
+
+  it('uses 0.90 duplicate_similarity ceiling for inorganic_chem while enforcing 0.85 for other branches', async () => {
+    const otherPublishedId = randomUUID();
+    const draftVec = createTargetCosineVector(0.89, 2, 3);
+    const publishedVec = createBasisVector(2);
+    const pyqVec = createBasisVector(0);
+
+    const dataSource = createInMemorySimilarityDataSource({
+      pyqEmbeddings: [pyqVec],
+      publishedQuestions: [{ id: otherPublishedId, embedding: publishedVec }],
+    });
+
+    const physicsDraft = createMockQuestionDraft({ sub_branch: 'physics', subject: 'Physics' });
+    const physicsDup = await runSimilarityGate({
+      questionId: randomUUID(),
+      draft: physicsDraft,
+      dataSource,
+      providers: createMockProviders({ embedText: () => draftVec }),
+    });
+    expect(physicsDup.duplicate_similarity_score).toBeCloseTo(0.89, 3);
+    expect(physicsDup.passed).toBe(false);
+    expect(physicsDup.duplicateGateLog.passed).toBe(false);
+
+    const inorganicDraft = createMockQuestionDraft({
+      subject: 'Chemistry',
+      sub_branch: 'inorganic_chem',
+      verification_route: 'rag',
+      declared_constants: {},
+    });
+    const inorganicOk = await runSimilarityGate({
+      questionId: randomUUID(),
+      draft: inorganicDraft,
+      dataSource,
+      providers: createMockProviders({ embedText: () => draftVec }),
+    });
+    expect(inorganicOk.duplicate_similarity_score).toBeCloseTo(0.89, 3);
+    expect(inorganicOk.passed).toBe(true);
+    expect(inorganicOk.duplicateGateLog.passed).toBe(true);
+
+    const highDupVec = createTargetCosineVector(0.91, 2, 3);
+    const inorganicFail = await runSimilarityGate({
+      questionId: randomUUID(),
+      draft: inorganicDraft,
+      dataSource,
+      providers: createMockProviders({ embedText: () => highDupVec }),
+    });
+    expect(inorganicFail.duplicate_similarity_score).toBeCloseTo(0.91, 3);
+    expect(inorganicFail.passed).toBe(false);
+    expect(inorganicFail.duplicateGateLog.passed).toBe(false);
   });
 
   it('rejects internal published duplicates while ignoring self-id, and executes Phase 1 Postgres RPC SQL format', async () => {
@@ -387,7 +451,7 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
     });
 
     expect(dupOut.passed).toBe(false);
-    expect(dupOut.gateLog.passed).toBe(true); // PYQ similarity itself is 0 <= 0.78
+    expect(dupOut.gateLog.passed).toBe(true); // PYQ similarity itself is 0 <= 0.85
     expect(dupOut.duplicateGateLog.passed).toBe(false);
     expect(dupOut.nearest_published_question_id).toBe(otherPublishedId);
     expect(dupOut.duplicate_similarity_score).toBeCloseTo(0.95, 3);
@@ -479,5 +543,53 @@ describe('Task 3.8 (similarity): Stage 4 Semantic Similarity & 0.78 PYQ Ceiling'
     expect(embText).toContain('Adiabatic free expansion of an ideal gas');
     expect(embText).toContain('Combustion in a rigid insulated bomb calorimeter');
     expect(embText).toContain('$\\Delta U = 0$, $\\Delta S_{\\text{total}} > 0$');
+  });
+
+  it('sanitizes bare text-mode \\textit and \\textbf outside math delimiters while preserving math-mode formatting', () => {
+    const raw =
+      'Consider \\textbf{List-I} and an \\textit{ideal monatomic gas} where \\textbf{\\textit{T}} satisfies $v_{\\textit{max}} = \\textbf{R} T_0$ and $$E_{\\textbf{tot}} = \\textit{const}$$. Also \\textbf{Case $x > 0$} holds.';
+    const sanitized = sanitizeBareTextModeLatex(raw);
+
+    expect(sanitized).toBe(
+      'Consider **List-I** and an *ideal monatomic gas* where ***T*** satisfies $v_{\\textit{max}} = \\textbf{R} T_0$ and $$E_{\\textbf{tot}} = \\textit{const}$$. Also **Case $x > 0$** holds.',
+    );
+    expect(normalizeLatexDelimiters('A \\textbf{bold} step with $\\textit{x}$')).toBe(
+      'A **bold** step with $\\textit{x}$',
+    );
+
+    const draftWithTextLatex = createMockQuestionDraft({
+      statement: 'Compare \\textbf{Compound A} and \\textit{trans}-but-2-ene at $T_{\\textit{b}}$.',
+      options: [
+        { key: 'A', text: '\\textbf{Major product} is formed \\textit{via} E2.' },
+        { key: 'B', text: '$k_{\\textbf{obs}}$ decreases.' },
+      ],
+      correct_answer: 'A',
+      solution: 'Hence \\textit{anti}-periplanar elimination gives \\textbf{Option A} cleanly.',
+      solution_steps: [
+        {
+          step_number: 1,
+          title: 'Elimination step',
+          explanation: 'Use \\textbf{strong base} in \\textit{polar aprotic} solvent.',
+          latex: 'r = k_{\\textbf{2}}[\\text{Base}]',
+        },
+      ],
+    });
+
+    const normalizedDraft = normalizeDraftLatex(draftWithTextLatex);
+    expect(normalizedDraft.statement).toBe(
+      'Compare **Compound A** and *trans*-but-2-ene at $T_{\\textit{b}}$.',
+    );
+    expect(
+      Array.isArray(normalizedDraft.options) ? normalizedDraft.options[0]?.text : '',
+    ).toBe('**Major product** is formed *via* E2.');
+    expect(
+      Array.isArray(normalizedDraft.options) ? normalizedDraft.options[1]?.text : '',
+    ).toBe('$k_{\\textbf{obs}}$ decreases.');
+    expect(normalizedDraft.solution).toBe(
+      'Hence *anti*-periplanar elimination gives **Option A** cleanly.',
+    );
+    expect(normalizedDraft.solution_steps[0]!.explanation).toBe(
+      'Use **strong base** in *polar aprotic* solvent.',
+    );
   });
 });

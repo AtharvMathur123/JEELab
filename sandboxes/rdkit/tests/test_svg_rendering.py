@@ -200,7 +200,40 @@ def test_stem_only_svg_verifies_products_without_leaking_them_into_diagram_svg(r
         }
     )
     assert code_leak_guard == 0
-    assert out_leak_guard["diagram_svg"] == render_molecule_svg("C[C@H](Br)CC")
+    assert out_leak_guard["diagram_svg"] == render_molecule_svg(
+        "C[C@H](Br)CC", legend="Compound 1"
+    )
+    assert ">Compound 1<" in out_leak_guard["diagram_svg"]
+
+    # Multiple stem molecules without explicit labels get Compound 1..3 <text> captions,
+    # and explicit molecule labels override defaults cleanly without leaking products.
+    code_multi, out_multi = run_runner_cli(
+        {
+            "stem_smiles": ["CC=O", "CC(=O)C", "c1ccccc1"],
+            "render_svg": True,
+            "stem_only_svg": True,
+        }
+    )
+    assert code_multi == 0
+    for expected_caption in ("Compound 1", "Compound 2", "Compound 3"):
+        assert f">{expected_caption}<" in out_multi["diagram_svg"]
+    assert "<text " in out_multi["diagram_svg"]
+
+    code_custom, out_custom = run_runner_cli(
+        {
+            "molecules": [
+                {"smiles": "CC=O", "role": "reactant", "label": "Aldehyde X"},
+                {"smiles": "CC(=O)C", "role": "reactant", "label": "Ketone Y"},
+                {"smiles": "CC(O)CC(=O)C", "role": "product", "label": "Aldol Z"},
+            ],
+            "render_svg": True,
+            "stem_only_svg": True,
+        }
+    )
+    assert code_custom == 0
+    assert ">Aldehyde X<" in out_custom["diagram_svg"]
+    assert ">Ketone Y<" in out_custom["diagram_svg"]
+    assert "Aldol Z" not in out_custom["diagram_svg"]
 
     # When NO stem molecules are designated (e.g., product-only or un-roled reaction),
     # RDKit verifies everything but returns NO diagram_svg.

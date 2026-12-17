@@ -318,6 +318,24 @@ describe('Task 3.8 (syllabus & consistency): Stage 4 Syllabus/Quality & Solution
       expect(judgeFailRes.passed).toBe(false);
       expect(judgeFailRes.derivation_matches_answer).toBe(false);
       expect(judgeFailRes.skipped_steps_detected).toBe(true);
+
+      // 5. Self-contradictory judge boolean (passed=false while derivation_matches_answer=true,
+      //    skipped_steps_detected=false, contradicts_verifier=false) reconciles cleanly to passed=true
+      const contradictoryJudgeProviders = createMockProviders({
+        checkSolutionConsistency: () => ({
+          passed: false,
+          derivation_matches_answer: true,
+          skipped_steps_detected: false,
+          contradicts_verifier: false,
+          rationale: 'The derivation rigorously follows all steps cleanly.',
+        }),
+      });
+      const reconciledRes = await runSolutionConsistencyGate({
+        questionId: randomUUID(),
+        draft: createMockQuestionDraft(),
+        providers: contradictoryJudgeProviders,
+      });
+      expect(reconciledRes.passed).toBe(true);
     });
   });
 });

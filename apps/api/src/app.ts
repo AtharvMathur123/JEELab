@@ -16,6 +16,7 @@ import { registerHealthRoutes } from './routes/health.js';
 import { registerQuestionRoutes } from './routes/questions.js';
 import { registerStatsRoutes } from './routes/stats.js';
 import { registerSubmissionRoutes } from './routes/submissions.js';
+import { registerTestRoutes } from './routes/tests.js';
 import {
   AuthService,
   type SupabaseTokenRemoteVerifier,
@@ -24,6 +25,7 @@ import { FlagService } from './services/flag.service.js';
 import { GradingService } from './services/grading.service.js';
 import { QuestionService } from './services/question.service.js';
 import { StatsService } from './services/stats.service.js';
+import { MockTestsService } from './services/tests.service.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -98,6 +100,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const gradingService = new GradingService(db, statsRefreshJob);
   const statsService = new StatsService(db);
   const flagService = new FlagService(db);
+  const testsService = new MockTestsService(db, statsRefreshJob);
 
   registerAuthPlugin(app, {
     env,
@@ -116,6 +119,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await registerSubmissionRoutes(app, { gradingService });
   await registerStatsRoutes(app, { statsService });
   await registerFlagRoutes(app, { flagService });
+  await registerTestRoutes(app, { testsService });
 
   return app;
 }

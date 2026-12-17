@@ -9,6 +9,7 @@ import {
   PipelineJobPayloadSchema,
   type PipelineJobPayload,
 } from '@jeelab/shared';
+import { loadPipelineEnv } from '../config/env.js';
 import {
   DEFAULT_QUEUE_CONCURRENCY,
   PIPELINE_QUEUE_NAMES,
@@ -16,6 +17,10 @@ import {
   isTransientError,
   type PipelineQueueName,
 } from '../config/queues.js';
+
+export const DEFAULT_WORKER_LOCK_DURATION_MS = 240_000;
+export const DEFAULT_WORKER_STALLED_INTERVAL_MS = 60_000;
+export const DEFAULT_WORKER_MAX_STALLED_COUNT = 1;
 
 export type PipelineStageHandler = (
   job: Job<PipelineJobPayload>,
@@ -35,6 +40,7 @@ export interface CreatePipelineWorkersOptions {
   redisUrl?: string;
   connection?: ConnectionOptions;
   prefix?: string;
+  defaultConcurrency?: number;
   concurrencyByQueue?: Partial<Record<PipelineQueueName, number>>;
   workerOptions?: Omit<WorkerOptions, 'connection' | 'concurrency' | 'prefix'>;
 }
@@ -42,7 +48,7 @@ export interface CreatePipelineWorkersOptions {
 export interface PipelineWorkerPool {
   readonly workers: PipelineWorkerMap;
   ready(): Promise<void>;
-  close(): Promise<void>;
+  close(force?: boolean): Promise<void>;
 }
 
 /**
@@ -86,6 +92,8 @@ export function createPipelineWorkers(
 ): PipelineWorkerPool {
   const connection = options.connection ?? buildBullmqConnectionOptions(options.redisUrl);
   const activeStages = options.stages ?? PIPELINE_QUEUE_NAMES;
+  const fallbackConcurrency =
+    options.defaultConcurrency ?? loadPipelineEnv().PIPELINE_WORKER_CONCURRENCY;
 
   const entries = activeStages.map((stage) => {
     const registeredHandler =
@@ -94,15 +102,22 @@ export function createPipelineWorkers(
         throw new UnrecoverableError(`No worker handler registered for stage "${stage}"`);
       });
 
+    const stageConcurrency =
+      options.concurrencyByQueue?.[stage] ??
+      fallbackConcurrency ??
+      DEFAULT_QUEUE_CONCURRENCY[stage];
+
     const worker = new Worker<PipelineJobPayload>(
       stage,
       wrapTransientAwareHandler(stage, registeredHandler),
       {
+        lockDuration: DEFAULT_WORKER_LOCK_DURATION_MS,
+        stalledInterval: DEFAULT_WORKER_STALLED_INTERVAL_MS,
+        maxStalledCount: DEFAULT_WORKER_MAX_STALLED_COUNT,
         ...options.workerOptions,
         connection,
         prefix: options.prefix,
-        concurrency:
-          options.concurrencyByQueue?.[stage] ?? DEFAULT_QUEUE_CONCURRENCY[stage],
+        concurrency: stageConcurrency,
       },
     );
 
@@ -118,8 +133,8 @@ export function createPipelineWorkers(
         Object.values(workers).map((worker) => worker.waitUntilReady()),
       );
     },
-    async close() {
-      await Promise.all(Object.values(workers).map((worker) => worker.close()));
+    async close(force = false) {
+      await Promise.all(Object.values(workers).map((worker) => worker.close(force)));
     },
   };
 }

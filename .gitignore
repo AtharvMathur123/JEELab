@@ -28,3 +28,4 @@ __pycache__/
 .DS_Store
 *.log
 data/
+data/ncert-inorganic/

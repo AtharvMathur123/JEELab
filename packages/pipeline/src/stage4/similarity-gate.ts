@@ -21,6 +21,15 @@ import type { SqlQueryable } from '../stage1/atomic-concept-sampler.js';
 import type { ValidationGateLogWriter } from '../stage3/vlm-consistency-gate.js';
 
 export const DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD = 0.85 as const;
+export const INORGANIC_DUPLICATE_SIMILARITY_THRESHOLD = 0.90 as const;
+
+export function resolveDuplicateSimilarityThreshold(
+  subBranch: QuestionDraft['sub_branch'],
+): number {
+  return subBranch === 'inorganic_chem'
+    ? INORGANIC_DUPLICATE_SIMILARITY_THRESHOLD
+    : DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
+}
 
 export class SimilarityGateError extends Error {
   readonly retryable = false as const;
@@ -309,8 +318,8 @@ export function buildQuestionEmbeddingText(draft: QuestionDraft): string {
 /**
  * Stage 4 Semantic Similarity Gate:
  * - Embeds the draft using `gemini-embedding-001` (1536 dims).
- * - Rejects internal duplicates against published/auto_validated questions.
- * - Auto-rejects any draft with `pyq_similarity_score > 0.78` against `pyq_archive`
+ * - Rejects internal duplicates against published/auto_validated questions (`< 0.85`, or `< 0.90` for `inorganic_chem`).
+ * - Auto-rejects any draft with `pyq_similarity_score > 0.85` against `pyq_archive`
  *   (Section 5 Rule 1).
  */
 export async function runSimilarityGate(
@@ -328,7 +337,8 @@ export async function runSimilarityGate(
   }
 
   const duplicateThreshold =
-    input.duplicateSimilarityThreshold ?? DEFAULT_DUPLICATE_SIMILARITY_THRESHOLD;
+    input.duplicateSimilarityThreshold ??
+    resolveDuplicateSimilarityThreshold(input.draft.sub_branch);
   if (
     !Number.isFinite(duplicateThreshold) ||
     duplicateThreshold <= 0 ||
