@@ -3545,6 +3545,28 @@ describe('Vertex AI Flex PayGo support & billing multipliers', () => {
         cachedInputTokens: 5_000_000,
       }),
     ).toBeCloseTo(0.125, 6);
+
+    // QuestionCostTracker.recordUsage preserves trafficType and bills ON_DEMAND_FLEX at 0.5x when costUsd is omitted
+    const tracker = new QuestionCostTracker({
+      questionId: randomUUID(),
+      maxCostUsd: 10,
+      maxTokens: 2_000_000,
+    });
+    const entry = tracker.recordUsage({
+      model: 'gemini-2.5-pro',
+      role: 'generator',
+      stage: 'stage2_code_model',
+      usage: {
+        inputTokens: 1_000_000,
+        outputTokens: 500_000,
+        totalTokens: 1_500_000,
+        cachedInputTokens: 0,
+        trafficType: 'ON_DEMAND_FLEX',
+      },
+    });
+    expect(entry.usage.trafficType).toBe('ON_DEMAND_FLEX');
+    expect(entry.costUsd).toBeCloseTo(3.125, 6);
+    expect(tracker.getSnapshot().estimatedCostUsd).toBeCloseTo(3.125, 6);
   });
 
   it('restores c1a5b84 120_000 token / $0.50 caps, unconstrained repair routing via models.generator, conditional diagram contracts, and recentPublishedStems in systemInstruction', async () => {

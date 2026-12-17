@@ -186,6 +186,70 @@ function isRepairFeedbackObject(value: unknown): value is RepairFeedback {
  * Normalizes exact SymPy/RDKit tracebacks, VLM visual critiques, Dual-Solver
  * discrepancies, or other Stage 2-4 gate errors into structured repair prompts.
  */
+function deepStableEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== typeof b || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    return a.every((item, idx) => deepStableEqual(item, b[idx]));
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+    const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+    if (keysA.length !== keysB.length) {
+      return false;
+    }
+    return keysA.every((k) => keysB.includes(k) && deepStableEqual(recA[k], recB[k]));
+  }
+  return false;
+}
+
+/**
+ * Returns true when a `stage3_vlm_consistency` repair kept all verified math & prose
+ * fields (`statement`, `options`, `correct_answer`, `verification_script`) intact so
+ * downstream verification can re-render the SVG via SymPy without re-running `stage2_prose_wrap`.
+ */
+export function isDiagramOnlyVlmRepair(params: {
+  failureStage?: string;
+  previousDraft?: QuestionDraft | null;
+  candidateDraft: QuestionDraft;
+  updatedVerificationSpec?: VerificationModelSpec | null;
+}): boolean {
+  if (params.failureStage !== 'stage3_vlm_consistency' || !params.previousDraft) {
+    return false;
+  }
+  const prev = params.previousDraft;
+  const cand = params.candidateDraft;
+  if (prev.verification_route !== 'sympy' || cand.verification_route !== 'sympy') {
+    return false;
+  }
+  if (
+    prev.statement.trim() !== cand.statement.trim() ||
+    prev.verification_script.trim() !== cand.verification_script.trim() ||
+    !deepStableEqual(prev.options ?? null, cand.options ?? null) ||
+    !deepStableEqual(prev.correct_answer, cand.correct_answer)
+  ) {
+    return false;
+  }
+  if (
+    params.updatedVerificationSpec &&
+    (params.updatedVerificationSpec.verification_route !== 'sympy' ||
+      params.updatedVerificationSpec.verification_script.trim() !==
+        prev.verification_script.trim())
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function extractRepairFeedback(errorOrFailure: unknown): RepairFeedback {
   if (isRepairFeedbackObject(errorOrFailure)) {
     return {

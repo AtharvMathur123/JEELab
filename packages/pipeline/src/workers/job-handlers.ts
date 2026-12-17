@@ -86,6 +86,7 @@ import {
   createInMemoryRepairStateStore,
   createPostgresRepairStateStore,
   extractRepairFeedback,
+  isDiagramOnlyVlmRepair,
   isDuplicateSimilarityRejection,
   runRepairLoop,
   type RepairFeedback,
@@ -626,6 +627,26 @@ async function runStage4ChecksForDraft(params: {
   pushLog(structuralOut.gateLog);
   assertStructuralValidationPassed(structuralOut);
 
+  const similarityOut = await runSimilarityGate({
+    questionId,
+    draft,
+    dataSource: deps.similarityDataSource,
+    providers: deps.providers,
+    costTracker,
+    gateLogWriter: deps.questionStore,
+  });
+  pushLog(similarityOut.gateLog);
+  pushLog(similarityOut.duplicateGateLog);
+  assertSimilarityGatePassed(similarityOut);
+  const similarityResult = {
+    pyqSimilarityScore: similarityOut.pyq_similarity_score,
+    duplicateSimilarityScore: similarityOut.duplicate_similarity_score,
+    embedding: [...similarityOut.embedding],
+  };
+  if (params.progressOut) {
+    params.progressOut.similarityResult = similarityResult;
+  }
+
   const dualSolverOut = await runDualSolverGate({
     questionId,
     draft,
@@ -646,26 +667,6 @@ async function runStage4ChecksForDraft(params: {
   };
   if (params.progressOut) {
     params.progressOut.dualSolverResult = dualSolverResult;
-  }
-
-  const similarityOut = await runSimilarityGate({
-    questionId,
-    draft,
-    dataSource: deps.similarityDataSource,
-    providers: deps.providers,
-    costTracker,
-    gateLogWriter: deps.questionStore,
-  });
-  pushLog(similarityOut.gateLog);
-  pushLog(similarityOut.duplicateGateLog);
-  assertSimilarityGatePassed(similarityOut);
-  const similarityResult = {
-    pyqSimilarityScore: similarityOut.pyq_similarity_score,
-    duplicateSimilarityScore: similarityOut.duplicate_similarity_score,
-    embedding: [...similarityOut.embedding],
-  };
-  if (params.progressOut) {
-    params.progressOut.similarityResult = similarityResult;
   }
 
   const qualityOut = await runSyllabusQualityGate({
@@ -1634,12 +1635,20 @@ export function createPipelineJobHandlers(
           retireOnHalt: true,
           verifyCandidate: async ({
             draft: candidateDraft,
+            previousDraft,
+            failureStage,
             updatedVerificationSpec,
             costTracker: iterTracker,
           }) => {
             let verifiedDraft = candidateDraft;
             let collectedLogs: ValidationGateLog[] = [...(state.gateLogs ?? [])];
             let candidateDiagramPrimitives = state.diagramPrimitives ?? null;
+            const diagramOnlyVlmRepair = isDiagramOnlyVlmRepair({
+              failureStage,
+              previousDraft,
+              candidateDraft,
+              updatedVerificationSpec,
+            });
 
             if (updatedVerificationSpec) {
               if (updatedVerificationSpec.verification_route === 'sympy') {
@@ -1655,21 +1664,29 @@ export function createPipelineJobHandlers(
                     },
                   );
                 }
-                const s2 = await executeSympyModelVerificationAndWrapProse({
-                  composition,
-                  modelSpec: updatedVerificationSpec,
-                  providers: deps.providers,
-                  costTracker: iterTracker,
-                  runSympySandbox: deps.sandboxExecutors?.runSympySandbox,
-                  sandboxOptions: deps.sandboxOptions,
-                });
-                verifiedDraft = s2.draft;
-                candidateDiagramPrimitives = isNonEmptyDiagramPrimitives(
-                  updatedVerificationSpec.diagram_primitives,
-                )
-                  ? (updatedVerificationSpec.diagram_primitives as unknown as SympyDiagramPrimitivesSpec)
-                  : null;
-                collectedLogs = mergeGateLogs(collectedLogs, [s2.gateLog]);
+                if (diagramOnlyVlmRepair) {
+                  candidateDiagramPrimitives = isNonEmptyDiagramPrimitives(
+                    updatedVerificationSpec.diagram_primitives,
+                  )
+                    ? (updatedVerificationSpec.diagram_primitives as unknown as SympyDiagramPrimitivesSpec)
+                    : candidateDiagramPrimitives;
+                } else {
+                  const s2 = await executeSympyModelVerificationAndWrapProse({
+                    composition,
+                    modelSpec: updatedVerificationSpec,
+                    providers: deps.providers,
+                    costTracker: iterTracker,
+                    runSympySandbox: deps.sandboxExecutors?.runSympySandbox,
+                    sandboxOptions: deps.sandboxOptions,
+                  });
+                  verifiedDraft = s2.draft;
+                  candidateDiagramPrimitives = isNonEmptyDiagramPrimitives(
+                    updatedVerificationSpec.diagram_primitives,
+                  )
+                    ? (updatedVerificationSpec.diagram_primitives as unknown as SympyDiagramPrimitivesSpec)
+                    : null;
+                  collectedLogs = mergeGateLogs(collectedLogs, [s2.gateLog]);
+                }
               } else {
                 if (
                   state.modelSpec?.verification_route === 'rdkit' &&

@@ -1650,7 +1650,7 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
       chapter: 'Electrostatics',
       question_type: 'numerical',
       options: null,
-      statement: 'Find the electric flux across $x = 2$.',
+      statement: 'Find the electric flux across $x = 2$ (take $g = 10\\text{ m/s}^2$).',
       correct_answer: 4,
       numerical_tolerance: { min: 3.99, max: 4.01 },
       declared_constants: { g: 10 },
@@ -1866,8 +1866,7 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
       const origEmbed = providers.embedder.embedText;
       const embedSpy = vi.fn(async (text: string, ctx) => {
         callOrder.push('similarity_embed');
-        expect(Date.now()).toBeGreaterThan(deadlineMs);
-        expect(ctx?.costTracker?.isDeadlineBypassed()).toBe(true);
+        expect(Date.now()).toBeLessThanOrEqual(deadlineMs);
         ctx?.costTracker?.assertCanProceed(0, 0);
         return origEmbed(text, ctx);
       });
@@ -1939,9 +1938,9 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
       expect(embedSpy).toHaveBeenCalledTimes(1);
       expect(qualitySpy).toHaveBeenCalledTimes(1);
       expect(callOrder.slice(0, 4)).toEqual([
+        'similarity_embed',
         'solver_a',
         'solver_b',
-        'similarity_embed',
         'syllabus_quality',
       ]);
 
@@ -2046,5 +2045,290 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
     // In-place retry succeeded within iteration 1 without bumping repair attempt to 2!
     expect(repairRes.attemptsUsed).toBe(1);
     expect(repairCalls).toBe(2);
+  });
+
+  it('runs stage4_similarity before runDualSolverGate in handlers.validation so PYQ/duplicate rejections skip Solver A and Solver B calls', async () => {
+    const qId = randomUUID();
+    const comp = createMockIdeationComposition({
+      questionId: qId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+    });
+    const draft = createMockQuestionDraft({
+      batch_id: comp.batchId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'numerical',
+      options: null,
+      correct_answer: 4,
+      numerical_tolerance: { min: 3.99, max: 4.01 },
+    });
+
+    const dupVec = new Array<number>(1536).fill(0);
+    dupVec[4] = 1;
+
+    const solverASpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_a', final_answer: 4 }),
+    );
+    const solverBSpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_b', final_answer: 4 }),
+    );
+
+    const providers = createMockProviders({
+      embedText: () => dupVec,
+      solveBlindA: solverASpy,
+      solveBlindB: solverBSpy,
+    });
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: comp.batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const questionStore = createInMemoryPipelineQuestionStore();
+    await questionStore.ensureDraftQuestion({
+      questionId: qId,
+      batchId: comp.batchId,
+      composition: comp,
+    });
+
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const handlers = createPipelineJobHandlers({
+      providers,
+      batchRepository: batchRepo,
+      questionStore,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: comp.selected_concepts,
+        blueprints: [comp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [dupVec],
+        publishedQuestions: [],
+      }),
+      queues,
+      sandboxExecutors: { runSympySandbox: createMockPassingSympyRepl() },
+    });
+
+    await handlers.validation!({
+      id: 'val-sim-before-solver',
+      data: {
+        batchId: comp.batchId,
+        questionId: qId,
+        stage: 'validation',
+        sub_branch: 'physics',
+        question_type: 'numerical',
+        chapter: 'Electrostatics',
+        repairAttempt: 0,
+        data: {
+          composition: comp,
+          draft,
+          gateLogs: [
+            { question_id: qId, gate_name: 'subject_verifier' as const, passed: true, details: {} },
+          ],
+        },
+      },
+      attemptsMade: 0,
+    } as never);
+
+    expect(solverASpy).not.toHaveBeenCalled();
+    expect(solverBSpy).not.toHaveBeenCalled();
+    expect(queues.repair.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips redundant stage2_prose_wrap during stage3_vlm_consistency repair when math/prose is unchanged while re-rendering SVG via runSympySandbox and running VLM + Dual-Solver', async () => {
+    const qId = randomUUID();
+    const comp = createMockIdeationComposition({
+      questionId: qId,
+      sub_branch: 'physics',
+      chapter: 'Laws of Motion',
+      question_type: 'numerical',
+    });
+
+    const originalPrimitives = {
+      width: 520,
+      height: 320,
+      background: '#ffffff',
+      primitives: [
+        { type: 'polygon', points: [[80, 260], [380, 260], [380, 100]] },
+        { type: 'angle_arc', vertex: [80, 260], p1: [380, 260], p2: [380, 100], radius: 32, label: 'θ' },
+      ],
+    };
+    const updatedPrimitives = {
+      ...originalPrimitives,
+      title: 'Fixed Wedge Geometry',
+    };
+    const originalModelSpec = {
+      verification_route: 'sympy' as const,
+      question_type: 'numerical' as const,
+      sub_branch: 'physics' as const,
+      chapter: 'Laws of Motion',
+      verification_script: 'import sympy as sp\nRESULT = {"correct_answer": 5, "numerical_tolerance": {"min": 4.99, "max": 5.01}, "constants_used": {"g": 10}}',
+      declared_constants: { g: 10 },
+      numerical_tolerance: { min: 4.99, max: 5.01 },
+      expected_sanity_checks: ['positive acceleration'],
+      correct_answer_preview: 5,
+      diagram_primitives: originalPrimitives,
+      modeling_notes: 'Incline plane model.',
+    };
+
+    const initialDraft = createMockQuestionDraft({
+      batch_id: comp.batchId,
+      sub_branch: 'physics',
+      chapter: 'Laws of Motion',
+      question_type: 'numerical',
+      statement: 'A block slides down a smooth wedge of angle theta with g = 10 m/s^2.',
+      options: null,
+      correct_answer: 5,
+      numerical_tolerance: { min: 4.99, max: 5.01 },
+      declared_constants: { g: 10 },
+      verification_script: originalModelSpec.verification_script,
+      diagram_source: '<svg viewBox="0 0 520 320"><rect x="10" y="10" width="20" height="20"/></svg>',
+    });
+
+    const wrapProseSpy = vi.fn(async () => initialDraft);
+    const vlmSpy = vi.fn(() => ({
+      passed: true,
+      labels_match: true,
+      angles_and_geometry_match: true,
+      stereocenters_match: true,
+      has_visual_overlap: false,
+      critique: 'Re-rendered wedge diagram passes all visual checks.',
+      issues: [],
+    }));
+    const solverASpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_a', final_answer: 5 }),
+    );
+    const solverBSpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_b', final_answer: 5 }),
+    );
+    const freshSvg =
+      '<svg viewBox="0 0 520 320"><title>Fixed Wedge Geometry</title><polygon points="80,260 380,260 380,100"/></svg>';
+    const baseSympyRepl = createMockPassingSympyRepl();
+    const sympySandboxSpy = vi.fn(
+      async (_input: Record<string, unknown>): Promise<SympySandboxExecutionResult> => {
+        const res = await baseSympyRepl();
+        if (!res.ok) {
+          return res;
+        }
+        return {
+          ...res,
+          diagram_svg: freshSvg,
+        };
+      },
+    );
+
+    const providers = createMockProviders({
+      wrapVerifiedProblemProse: wrapProseSpy,
+      repairDraft: (input) => ({
+        draft: input.previousDraft,
+        updatedVerificationSpec: {
+          ...originalModelSpec,
+          diagram_primitives: updatedPrimitives,
+        },
+        repairSummary: 'Adjusted diagram title band without touching verified math/prose.',
+      }),
+      verifyDiagramConsistency: vlmSpy,
+      solveBlindA: solverASpy,
+      solveBlindB: solverBSpy,
+    });
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: comp.batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const questionStore = createInMemoryPipelineQuestionStore();
+    await questionStore.ensureDraftQuestion({
+      questionId: qId,
+      batchId: comp.batchId,
+      composition: comp,
+    });
+
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const handlers = createPipelineJobHandlers({
+      providers,
+      batchRepository: batchRepo,
+      questionStore,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: comp.selected_concepts,
+        blueprints: [comp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [],
+        publishedQuestions: [],
+      }),
+      queues,
+      sandboxExecutors: { runSympySandbox: sympySandboxSpy },
+    });
+
+    await handlers.repair!({
+      id: 'repair-vlm-diagram-only',
+      data: {
+        batchId: comp.batchId,
+        questionId: qId,
+        stage: 'repair',
+        sub_branch: 'physics',
+        question_type: 'numerical',
+        chapter: 'Laws of Motion',
+        repairAttempt: 1,
+        data: {
+          composition: comp,
+          draft: initialDraft,
+          modelSpec: originalModelSpec,
+          diagramPrimitives: originalPrimitives,
+          requiresDiagram: true,
+          currentStatus: 'draft',
+          gateLogs: [
+            { question_id: qId, gate_name: 'subject_verifier' as const, passed: true, details: {} },
+          ],
+          repairFeedback: {
+            failureStage: 'stage3_vlm_consistency',
+            feedback: 'Label overlapped top edge.',
+            traceback: null,
+          },
+        },
+      },
+      attemptsMade: 0,
+    } as never);
+
+    expect(wrapProseSpy).not.toHaveBeenCalled();
+    const diagramRenderCalls = sympySandboxSpy.mock.calls.filter(
+      ([input]) => input.diagram_primitives !== undefined,
+    );
+    expect(diagramRenderCalls).toHaveLength(1);
+    expect(sympySandboxSpy).toHaveBeenCalledTimes(3); // 1 Stage 3 SVG render + 2 Dual-Solver REPL calls
+    expect(vlmSpy).toHaveBeenCalledTimes(1);
+    expect(solverASpy).toHaveBeenCalledTimes(1);
+    expect(solverBSpy).toHaveBeenCalledTimes(1);
+    expect(queues.publish.add).toHaveBeenCalledTimes(1);
   });
 });

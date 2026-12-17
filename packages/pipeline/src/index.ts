@@ -324,6 +324,7 @@ export {
   createInMemoryRepairStateStore,
   createPostgresRepairStateStore,
   extractRepairFeedback,
+  isDiagramOnlyVlmRepair,
   isDuplicateSimilarityRejection,
   runRepairLoop,
   type RepairFeedback,

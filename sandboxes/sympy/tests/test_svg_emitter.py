@@ -499,3 +499,95 @@ def test_viewbox_auto_padding_and_title_header_band_prevent_clipping_and_overlap
     ]
     assert len(title_texts) == 1
     assert float(title_texts[0].attrib["y"]) < 10.0
+
+
+def test_plot_2d_photoelectric_rotates_y_label_clears_title_and_avoids_line_and_axis_overlap():
+    from diagram_svg import _boxes_overlap, _rect_to_segment_distance
+
+    svg = emit_svg(
+        {
+            "width": 520,
+            "height": 340,
+            "background": "#ffffff",
+            "primitives": [
+                {
+                    "type": "plot_2d",
+                    "title": "Stopping Potential V_0 vs Frequency ν",
+                    "x_range": [0, 10],
+                    "y_range": [0, 4],
+                    "x_label": "ν (10^14 Hz)",
+                    "y_label": "V_0 (Volts)",
+                    "grid": True,
+                    "curves": [{"points": [[4, 0], [10, 3]], "stroke": "#2563eb"}],
+                    "markers": [
+                        {"x": 4, "y": 0, "label": "ν_0"},
+                        {"x": 8, "y": 2, "label": "(ν₁, V₁)", "dashed_to_axes": True},
+                    ],
+                }
+            ],
+        }
+    )
+    validate_svg_security(svg)
+    root = ET.fromstring(svg)
+    texts = list(root.iter("{http://www.w3.org/2000/svg}text"))
+
+    def approx_box(el: ET.Element) -> tuple[float, float, float, float]:
+        x = float(el.attrib["x"])
+        y = float(el.attrib["y"])
+        fs = float(el.attrib.get("font-size", "13"))
+        anchor = el.attrib.get("text-anchor", "middle")
+        txt = "".join(el.itertext())
+        w = max(fs * 0.8, len(txt) * fs * 0.62)
+        dx0, dx1 = (
+            (-2.0, w + 2.0)
+            if anchor == "start"
+            else ((-w - 2.0, 2.0) if anchor == "end" else (-w / 2.0 - 2.0, w / 2.0 + 2.0))
+        )
+        dy0, dy1 = -fs * 0.95, fs * 0.35
+        tf = el.attrib.get("transform", "")
+        if "rotate(-90" in tf:
+            # Rotated -90deg around (x, y): horizontal dx maps to vertical (-dx), dy maps to x
+            return (x + dy0, y - dx1, x + dy1, y - dx0)
+        return (x + dx0, y + dy0, x + dx1, y + dy1)
+
+    title_el = next(el for el in texts if "Stopping Potential" in "".join(el.itertext()))
+    ylabel_el = next(el for el in texts if "Volts" in "".join(el.itertext()))
+    nu0_el = next(el for el in texts if "".join(el.itertext()) == "ν₀")
+    pt_el = next(el for el in texts if "(ν₁, V₁)" in "".join(el.itertext()))
+
+    # 1. Y-axis label must be rotated -90 deg in the left margin >= 36px left of y-ticks
+    assert ylabel_el.attrib.get("transform", "").startswith("rotate(-90 ")
+    ytick_boxes = [
+        approx_box(el)
+        for el in texts
+        if el.attrib.get("text-anchor") == "end" and el.attrib.get("font-size") == "11"
+    ]
+    min_ytick_left = min(b[0] for b in ytick_boxes)
+    assert min_ytick_left - float(ylabel_el.attrib["x"]) >= 36.0
+
+    # 2. Title and Y-axis label never overlap, and title sits comfortably above plot frame top
+    title_box = approx_box(title_el)
+    ylabel_box = approx_box(ylabel_el)
+    assert not _boxes_overlap(title_box, ylabel_box, margin=4.0)
+    # Border frame is the second <rect> (first is plot background / svg background)
+    rects = list(root.iter("{http://www.w3.org/2000/svg}rect"))
+    frame_rect = next(r for r in rects if r.attrib.get("fill") == "none")
+    frame_top = float(frame_rect.attrib["y"])
+    frame_bottom = frame_top + float(frame_rect.attrib["height"])
+    assert title_box[3] < frame_top - 10.0
+
+    # 3. Marker labels avoid plotted line segment (px=78+0.4*410..488) and axes/ticks
+    box_x = float(frame_rect.attrib["x"])
+    box_w = float(frame_rect.attrib["width"])
+    p_start = (box_x + 0.4 * box_w, frame_bottom)
+    p_end = (box_x + 1.0 * box_w, frame_top + 0.25 * (frame_bottom - frame_top))
+
+    for marker_el in (nu0_el, pt_el):
+        mbox = approx_box(marker_el)
+        assert not _boxes_overlap(mbox, title_box, margin=2.0)
+        assert not _boxes_overlap(mbox, ylabel_box, margin=2.0)
+        for ytb in ytick_boxes:
+            assert not _boxes_overlap(mbox, ytb, margin=2.0)
+        assert _rect_to_segment_distance(*mbox, p_start[0], p_start[1], p_end[0], p_end[1]) >= 8.0
+        # Marker labels remain strictly above x-axis line (not colliding with x-axis or x-ticks)
+        assert mbox[3] < frame_bottom

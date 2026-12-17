@@ -331,6 +331,7 @@ export class QuestionCostTracker {
         input.usage.cachedInputTokens !== undefined
           ? Math.max(0, Math.trunc(input.usage.cachedInputTokens))
           : undefined,
+      ...(input.usage.trafficType ? { trafficType: input.usage.trafficType } : {}),
     };
 
     const callCostUsd =

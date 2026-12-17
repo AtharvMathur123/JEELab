@@ -374,12 +374,13 @@ def _add_label(
     anchor: str = "middle",
     bbox: _BBoxTracker | None = None,
     font_weight: str | None = None,
-) -> None:
+    rotate_deg: float | None = None,
+) -> tuple[float, float, float, float] | None:
     if label is None or label == "":
-        return
+        return None
     txt = sanitize_svg_label(label)
     if txt == "":
-        return
+        return None
     valid_anchor = anchor if anchor in {"start", "middle", "end"} else "middle"
     attrs = {
         "x": _fmt(x),
@@ -391,6 +392,8 @@ def _add_label(
     }
     if font_weight:
         attrs["font-weight"] = font_weight
+    if rotate_deg is not None:
+        attrs["transform"] = f"rotate({_fmt(rotate_deg)} {_fmt(x)} {_fmt(y)})"
     el = ET.SubElement(parent, _svg_tag("text"), attrs)
 
     segments = _tokenize_sub_super(txt)
@@ -421,17 +424,111 @@ def _add_label(
             ts.text = seg_txt
             current_dy = target_dy
 
+    est_w = max(font_size * 0.8, vis_chars * font_size * 0.62)
+    if valid_anchor == "start":
+        dx0, dx1 = -2.0, est_w + 2.0
+    elif valid_anchor == "end":
+        dx0, dx1 = -est_w - 2.0, 2.0
+    else:
+        dx0, dx1 = -est_w / 2.0 - 2.0, est_w / 2.0 + 2.0
+    dy0 = -font_size * 0.95 - (4.0 if has_sup else 0.0)
+    dy1 = font_size * 0.35 + (4.0 if has_sub else 0.0)
+
+    if rotate_deg is not None:
+        rad = math.radians(rotate_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        xs_r: list[float] = []
+        ys_r: list[float] = []
+        for rx, ry in ((dx0, dy0), (dx1, dy0), (dx1, dy1), (dx0, dy1)):
+            px_r = x + rx * ca - ry * sa
+            py_r = y + rx * sa + ry * ca
+            xs_r.append(px_r)
+            ys_r.append(py_r)
+        rect_box = (min(xs_r), min(ys_r), max(xs_r), max(ys_r))
+    else:
+        rect_box = (x + dx0, y + dy0, x + dx1, y + dy1)
+
     if bbox is not None:
-        est_w = max(font_size * 0.8, vis_chars * font_size * 0.62)
-        if valid_anchor == "start":
-            bx0, bx1 = x - 2.0, x + est_w + 2.0
-        elif valid_anchor == "end":
-            bx0, bx1 = x - est_w - 2.0, x + 2.0
-        else:
-            bx0, bx1 = x - est_w / 2.0 - 2.0, x + est_w / 2.0 + 2.0
-        by0 = y - font_size * 0.95 - (4.0 if has_sup else 0.0)
-        by1 = y + font_size * 0.35 + (4.0 if has_sub else 0.0)
-        bbox.add_box(bx0, by0, bx1, by1)
+        bbox.add_box(*rect_box)
+    return rect_box
+
+
+def _estimate_label_box(
+    x: float,
+    y: float,
+    label: Any,
+    *,
+    font_size: float = 12.0,
+    anchor: str = "middle",
+) -> tuple[float, float, float, float]:
+    txt = sanitize_svg_label(label)
+    segments = _tokenize_sub_super(txt) if txt else []
+    has_sub = any(kind == "sub" for kind, _ in segments)
+    has_sup = any(kind == "sup" for kind, _ in segments)
+    vis_chars = (
+        sum(len(seg_txt) * (0.78 if kind in {"sub", "sup"} else 1.0) for kind, seg_txt in segments)
+        if segments
+        else float(len(txt))
+    )
+    est_w = max(font_size * 0.8, vis_chars * font_size * 0.62)
+    if anchor == "start":
+        dx0, dx1 = -2.0, est_w + 2.0
+    elif anchor == "end":
+        dx0, dx1 = -est_w - 2.0, 2.0
+    else:
+        dx0, dx1 = -est_w / 2.0 - 2.0, est_w / 2.0 + 2.0
+    dy0 = -font_size * 0.95 - (4.0 if has_sup else 0.0)
+    dy1 = font_size * 0.35 + (4.0 if has_sub else 0.0)
+    return (x + dx0, y + dy0, x + dx1, y + dy1)
+
+
+def _point_to_segment_distance(
+    px: float,
+    py: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> float:
+    dx, dy = x1 - x0, y1 - y0
+    len_sq = dx * dx + dy * dy
+    if len_sq < 1e-12:
+        return math.hypot(px - x0, py - y0)
+    t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / len_sq))
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+
+
+def _rect_to_segment_distance(
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> float:
+    if _clip_segment_to_rect(x0, y0, x1, y1, rx0, rx1, ry0, ry1) is not None:
+        return 0.0
+    d_ep0 = math.hypot(max(rx0 - x0, 0.0, x0 - rx1), max(ry0 - y0, 0.0, y0 - ry1))
+    d_ep1 = math.hypot(max(rx0 - x1, 0.0, x1 - rx1), max(ry0 - y1, 0.0, y1 - ry1))
+    best = min(d_ep0, d_ep1)
+    for cx, cy in ((rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1)):
+        best = min(best, _point_to_segment_distance(cx, cy, x0, y0, x1, y1))
+    return best
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    margin: float = 2.0,
+) -> bool:
+    return not (
+        a[2] + margin <= b[0]
+        or b[2] + margin <= a[0]
+        or a[3] + margin <= b[1]
+        or b[3] + margin <= a[1]
+    )
 
 
 def _ensure_arrow_marker(defs: ET.Element, color: str = "#111827") -> str:
@@ -1350,10 +1447,39 @@ def _render_plot_2d(
             missing_keys=("curves",),
         )
 
-    box_x = _num(prim.get("x", 64.0), "plot_2d.x")
-    box_y = _num(prim.get("y", 38.0), "plot_2d.y")
+    x_ticks_raw = prim.get("x_ticks")
+    if x_ticks_raw is not None:
+        if not isinstance(x_ticks_raw, Sequence) or isinstance(x_ticks_raw, (str, bytes)):
+            raise DiagramValidationError("plot_2d.x_ticks must be a sequence of numbers", ptype="plot_2d")
+        x_ticks = [
+            _num(t, f"plot_2d.x_ticks[{i}]")
+            for i, t in enumerate(x_ticks_raw)
+            if x_min - 1e-9 <= _num(t, f"plot_2d.x_ticks[{i}]") <= x_max + 1e-9
+        ]
+    else:
+        x_ticks = _nice_ticks(x_min, x_max)
+
+    y_ticks_raw = prim.get("y_ticks")
+    if y_ticks_raw is not None:
+        if not isinstance(y_ticks_raw, Sequence) or isinstance(y_ticks_raw, (str, bytes)):
+            raise DiagramValidationError("plot_2d.y_ticks must be a sequence of numbers", ptype="plot_2d")
+        y_ticks = [
+            _num(t, f"plot_2d.y_ticks[{i}]")
+            for i, t in enumerate(y_ticks_raw)
+            if y_min - 1e-9 <= _num(t, f"plot_2d.y_ticks[{i}]") <= y_max + 1e-9
+        ]
+    else:
+        y_ticks = _nice_ticks(y_min, y_max)
+
+    max_ytick_chars = max((len(_fmt(yt)) for yt in y_ticks), default=1)
+    est_ytick_w = max(12.0, max_ytick_chars * 11.0 * 0.62)
+
+    default_box_x = max(76.0, 48.0 + est_ytick_w + 18.0) if prim.get("y_label") else 64.0
+    default_box_y = 52.0 if prim.get("title") else 38.0
+    box_x = _num(prim.get("x", default_box_x), "plot_2d.x")
+    box_y = _num(prim.get("y", default_box_y), "plot_2d.y")
     box_w = _num(prim.get("width", max(140.0, canvas_width - box_x - 32.0)), "plot_2d.width")
-    box_h = _num(prim.get("height", max(120.0, canvas_height - box_y - 52.0)), "plot_2d.height")
+    box_h = _num(prim.get("height", max(120.0, canvas_height - box_y - 54.0)), "plot_2d.height")
     if box_w <= 0 or box_h <= 0:
         raise DiagramValidationError("plot_2d width and height must be positive", ptype="plot_2d")
     if bbox is not None:
@@ -1381,30 +1507,6 @@ def _render_plot_2d(
             "stroke": "none",
         },
     )
-
-    x_ticks_raw = prim.get("x_ticks")
-    if x_ticks_raw is not None:
-        if not isinstance(x_ticks_raw, Sequence) or isinstance(x_ticks_raw, (str, bytes)):
-            raise DiagramValidationError("plot_2d.x_ticks must be a sequence of numbers", ptype="plot_2d")
-        x_ticks = [
-            _num(t, f"plot_2d.x_ticks[{i}]")
-            for i, t in enumerate(x_ticks_raw)
-            if x_min - 1e-9 <= _num(t, f"plot_2d.x_ticks[{i}]") <= x_max + 1e-9
-        ]
-    else:
-        x_ticks = _nice_ticks(x_min, x_max)
-
-    y_ticks_raw = prim.get("y_ticks")
-    if y_ticks_raw is not None:
-        if not isinstance(y_ticks_raw, Sequence) or isinstance(y_ticks_raw, (str, bytes)):
-            raise DiagramValidationError("plot_2d.y_ticks must be a sequence of numbers", ptype="plot_2d")
-        y_ticks = [
-            _num(t, f"plot_2d.y_ticks[{i}]")
-            for i, t in enumerate(y_ticks_raw)
-            if y_min - 1e-9 <= _num(t, f"plot_2d.y_ticks[{i}]") <= y_max + 1e-9
-        ]
-    else:
-        y_ticks = _nice_ticks(y_min, y_max)
 
     if prim.get("grid", True):
         for xt in x_ticks:
@@ -1586,6 +1688,23 @@ def _render_plot_2d(
                 },
             )
 
+    axis_segments_px: list[tuple[float, float, float, float]] = [
+        (box_x, box_y, box_x + box_w, box_y),
+        (box_x, box_y + box_h, box_x + box_w, box_y + box_h),
+        (box_x, box_y, box_x, box_y + box_h),
+        (box_x + box_w, box_y, box_x + box_w, box_y + box_h),
+    ]
+    if prim.get("show_zero_axes", True):
+        if x_min <= 0.0 <= x_max:
+            zx = to_px(0.0)
+            axis_segments_px.append((zx, box_y, zx, box_y + box_h))
+        if y_min <= 0.0 <= y_max:
+            zy = to_py(0.0)
+            axis_segments_px.append((box_x, zy, box_x + box_w, zy))
+
+    plotted_segments_px: list[tuple[float, float, float, float]] = []
+    occupied_label_boxes: list[tuple[float, float, float, float]] = []
+
     palette = ("#2563eb", "#dc2626", "#059669", "#7c3aed", "#d97706")
     for c_idx, curve in enumerate(curves):
         c_stroke = _color(curve.get("stroke"), palette[c_idx % len(palette)])
@@ -1680,6 +1799,11 @@ def _render_plot_2d(
                 if c_dashed:
                     attrs["stroke-dasharray"] = "6 4"
                 ET.SubElement(root, _svg_tag("path"), attrs)
+                for run in subpaths:
+                    for r_idx in range(len(run) - 1):
+                        plotted_segments_px.append(
+                            (run[r_idx][0], run[r_idx][1], run[r_idx + 1][0], run[r_idx + 1][1])
+                        )
 
                 mid_run = max(subpaths, key=len)
                 mid_i = max(0, (len(mid_run) - 2) // 2)
@@ -1714,6 +1838,10 @@ def _render_plot_2d(
                     if c_dashed:
                         attrs["stroke-dasharray"] = "6 4"
                     ET.SubElement(root, _svg_tag("path"), attrs)
+                    for r_idx in range(len(px_pts) - 1):
+                        plotted_segments_px.append(
+                            (px_pts[r_idx][0], px_pts[r_idx][1], px_pts[r_idx + 1][0], px_pts[r_idx + 1][1])
+                        )
                     mid_i = max(0, (len(px_pts) - 2) // 2)
                     s0, s1 = px_pts[mid_i], px_pts[mid_i + 1]
                     longest_px_seg = (s0[0], s0[1], s1[0], s1[1])
@@ -1743,6 +1871,7 @@ def _render_plot_2d(
                     if c_dashed:
                         attrs["stroke-dasharray"] = "6 4"
                     ET.SubElement(root, _svg_tag("path"), attrs)
+                    plotted_segments_px.extend(segs)
                     longest_px_seg = max(
                         segs,
                         key=lambda s: math.hypot(s[2] - s[0], s[3] - s[1]),
@@ -1768,7 +1897,9 @@ def _render_plot_2d(
             ly = label_anchor[1] - 16.0
             if ly < box_y + 14.0:
                 ly = min(box_y + box_h - 14.0, label_anchor[1] + 20.0)
-            _add_label(root, lx, ly, curve["label"], font_size=12, fill=c_stroke, bbox=bbox)
+            c_box = _add_label(root, lx, ly, curve["label"], font_size=12, fill=c_stroke, bbox=bbox)
+            if c_box is not None:
+                occupied_label_boxes.append(c_box)
 
     # Plot border frame (drawn over shaded regions and curve ends)
     ET.SubElement(
@@ -1800,7 +1931,11 @@ def _render_plot_2d(
                 "stroke-width": "1.2",
             },
         )
-        _add_label(root, px, box_y + box_h + 18, _fmt(xt), font_size=11, fill=default_stroke, bbox=bbox)
+        xt_box = _add_label(
+            root, px, box_y + box_h + 18, _fmt(xt), font_size=11, fill=default_stroke, bbox=bbox
+        )
+        if xt_box is not None:
+            occupied_label_boxes.append(xt_box)
 
     for yt in y_ticks:
         py = to_py(yt)
@@ -1816,7 +1951,7 @@ def _render_plot_2d(
                 "stroke-width": "1.2",
             },
         )
-        _add_label(
+        yt_box = _add_label(
             root,
             box_x - 9,
             py + 4,
@@ -1826,8 +1961,53 @@ def _render_plot_2d(
             anchor="end",
             bbox=bbox,
         )
+        if yt_box is not None:
+            occupied_label_boxes.append(yt_box)
 
-    # Markers (rendered above border/curves with dashed drop-lines and >=14px offset labels)
+    # Render title and axis labels BEFORE marker placement so collision checks can avoid them too.
+    if prim.get("title"):
+        t_box = _add_label(
+            root,
+            box_x + box_w / 2.0,
+            box_y - 24.0,
+            prim["title"],
+            font_size=14,
+            fill=default_stroke,
+            bbox=bbox,
+            font_weight="600",
+        )
+        if t_box is not None:
+            occupied_label_boxes.append(t_box)
+    if prim.get("x_label"):
+        xl_box = _add_label(
+            root,
+            box_x + box_w / 2.0,
+            box_y + box_h + 40.0,
+            prim["x_label"],
+            font_size=13,
+            fill=default_stroke,
+            bbox=bbox,
+        )
+        if xl_box is not None:
+            occupied_label_boxes.append(xl_box)
+    if prim.get("y_label"):
+        y_label_x = box_x - 9.0 - est_ytick_w - 38.0
+        y_label_y = box_y + box_h / 2.0
+        yl_box = _add_label(
+            root,
+            y_label_x,
+            y_label_y,
+            prim["y_label"],
+            font_size=13,
+            fill=default_stroke,
+            anchor="middle",
+            bbox=bbox,
+            rotate_deg=-90.0,
+        )
+        if yl_box is not None:
+            occupied_label_boxes.append(yl_box)
+
+    # Markers (rendered above border/curves with slope/clearance-aware quadrant label placement)
     markers = prim.get("markers") or []
     if not isinstance(markers, Sequence) or isinstance(markers, (str, bytes)):
         raise DiagramValidationError("plot_2d.markers must be a sequence", ptype="plot_2d")
@@ -1846,7 +2026,11 @@ def _render_plot_2d(
             continue
         px, py = to_px(mx), to_py(my)
         m_color = _color(marker.get("color", marker.get("fill")), "#dc2626")
+        drop_segments: list[tuple[float, float, float, float]] = []
         if marker.get("dashed_to_axes"):
+            drop_v = (px, py, px, box_y + box_h)
+            drop_h = (px, py, box_x, py)
+            drop_segments.extend((drop_v, drop_h))
             ET.SubElement(
                 root,
                 _svg_tag("line"),
@@ -1886,44 +2070,84 @@ def _render_plot_2d(
             },
         )
         if marker.get("label"):
-            near_right = px + 36.0 > box_x + box_w
-            near_top = py - 20.0 < box_y
-            lx = px - 14.0 if near_right else px + 14.0
-            ly = py + 18.0 if near_top else py - 14.0
-            anchor = "end" if near_right else "start"
-            _add_label(root, lx, ly, marker["label"], font_size=12, fill=default_stroke, anchor=anchor, bbox=bbox)
+            m_label = marker["label"]
+            # Estimate local curve tangent at nearby segments so normal directions are rewarded.
+            nearby_tangents: list[tuple[float, float]] = []
+            for seg in plotted_segments_px:
+                if _point_to_segment_distance(px, py, *seg) <= 32.0:
+                    sdx, sdy = seg[2] - seg[0], seg[3] - seg[1]
+                    slen = math.hypot(sdx, sdy)
+                    if slen > 1e-6:
+                        nearby_tangents.append((sdx / slen, sdy / slen))
 
-    if prim.get("title"):
-        _add_label(
-            root,
-            box_x + box_w / 2.0,
-            box_y - 20.0,
-            prim["title"],
-            font_size=14,
-            fill=default_stroke,
-            bbox=bbox,
-        )
-    if prim.get("x_label"):
-        _add_label(
-            root,
-            box_x + box_w / 2.0,
-            box_y + box_h + 36.0,
-            prim["x_label"],
-            font_size=13,
-            fill=default_stroke,
-            bbox=bbox,
-        )
-    if prim.get("y_label"):
-        _add_label(
-            root,
-            max(16.0, box_x),
-            box_y - 14.0,
-            prim["y_label"],
-            font_size=13,
-            fill=default_stroke,
-            anchor="start",
-            bbox=bbox,
-        )
+            candidates: tuple[tuple[float, float, str], ...] = (
+                (px + 14.0, py - 14.0, "start"),
+                (px - 14.0, py - 14.0, "end"),
+                (px + 14.0, py + 22.0, "start"),
+                (px - 14.0, py + 22.0, "end"),
+            )
+            best_choice: tuple[float, float, str] = candidates[0]
+            best_score = -math.inf
+            all_aux_segs = axis_segments_px + drop_segments
+
+            for cand_x, cand_y, cand_anchor in candidates:
+                cbox = _estimate_label_box(
+                    cand_x, cand_y, m_label, font_size=12.0, anchor=cand_anchor
+                )
+                curve_clear = (
+                    min(_rect_to_segment_distance(*cbox, *seg) for seg in plotted_segments_px)
+                    if plotted_segments_px
+                    else 999.0
+                )
+                aux_clear = (
+                    min(_rect_to_segment_distance(*cbox, *seg) for seg in all_aux_segs)
+                    if all_aux_segs
+                    else 999.0
+                )
+                # Keep marker label strictly inside plot frame boundaries cleanly away from ticks.
+                overflow = (
+                    max(0.0, (box_x + 2.0) - cbox[0])
+                    + max(0.0, cbox[2] - (box_x + box_w - 2.0))
+                    + max(0.0, (box_y + 2.0) - cbox[1])
+                    + max(0.0, cbox[3] - (box_y + box_h - 2.0))
+                )
+                overlaps_existing = any(
+                    _boxes_overlap(cbox, obox, margin=2.0) for obox in occupied_label_boxes
+                )
+                # Orthogonal projection away from nearby curve tangent breaks ties toward normal side.
+                tangent_bonus = 0.0
+                if nearby_tangents:
+                    bcx = (cbox[0] + cbox[2]) / 2.0 - px
+                    bcy = (cbox[1] + cbox[3]) / 2.0 - py
+                    blen = math.hypot(bcx, bcy)
+                    if blen > 1e-6:
+                        bux, buy = bcx / blen, bcy / blen
+                        ortho = min(abs(bux * (-ty) + buy * tx) for tx, ty in nearby_tangents)
+                        tangent_bonus = ortho * 12.0
+
+                score = (
+                    min(curve_clear, 60.0) * 2.0
+                    + min(aux_clear, 40.0)
+                    + tangent_bonus
+                    - overflow * 25.0
+                    - (1_000.0 if overlaps_existing else 0.0)
+                )
+                if score > best_score:
+                    best_score = score
+                    best_choice = (cand_x, cand_y, cand_anchor)
+
+            m_box = _add_label(
+                root,
+                best_choice[0],
+                best_choice[1],
+                m_label,
+                font_size=12,
+                fill=default_stroke,
+                anchor=best_choice[2],
+                bbox=bbox,
+            )
+            if m_box is not None:
+                occupied_label_boxes.append(m_box)
 
 
 def _render_two_terminal(
