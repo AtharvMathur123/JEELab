@@ -981,9 +981,9 @@ const STATEMENT_CONSTANT_ASSIGNMENTS: readonly ConstantSignatureRule[] = [
   },
   {
     key: 'pi',
-    statementPattern: /(?:\\pi|\bpi)\s*=\s*(3\.14\d*|22\s*\/\s*7)/,
-    valuePattern: /(?:\\pi|\bpi)\s*=\s*(3\.14\d*)/g,
-    aliases: ['pi', '\\pi'],
+    statementPattern: /(?:\\pi|\bpi|π)\s*=\s*(3\.14\d*|22\s*\/\s*7)/,
+    valuePattern: /(?:\\pi|\bpi|π)\s*=\s*(3\.14\d*)/g,
+    aliases: ['pi', '\\pi', 'π'],
   },
   {
     key: 'G',
@@ -1018,12 +1018,15 @@ function escapeRegex(value: string): string {
 function statementMentionsConstant(text: string, name: string): boolean {
   const candidates =
     name === 'pi'
-      ? ['pi', '\\pi']
+      ? ['pi', '\\pi', 'π']
       : name === 'epsilon_0'
         ? ['epsilon_0', '\\epsilon_0', '\\varepsilon_0', 'eps_0']
         : [name];
 
   return candidates.some((token) => {
+    if (token === 'π') {
+      return /π/.test(text);
+    }
     const pattern = token.startsWith('\\')
       ? new RegExp(`${escapeRegex(token)}(?![A-Za-z])`)
       : new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(token)}(?![A-Za-z0-9_])`);
@@ -1058,10 +1061,13 @@ function checkDeclaredConstants(rawDraft: Record<string, unknown>): string[] {
       errors.push(`declared_constants["${key}"] must be a finite number`);
       continue;
     }
+    const isExactMathPi = key === 'pi' && Math.abs(val - Math.PI) <= 1e-6;
     if (!statementMentionsConstant(problemText, key)) {
-      errors.push(
-        `declared_constants["${key}"] = ${val} is not explicitly declared in the problem statement`,
-      );
+      if (!isExactMathPi || !/(?:\\pi|π)/i.test(problemText)) {
+        errors.push(
+          `declared_constants["${key}"] = ${val} is not explicitly declared in the problem statement`,
+        );
+      }
     }
 
     const rule = STATEMENT_CONSTANT_ASSIGNMENTS.find((r) => r.key === key);

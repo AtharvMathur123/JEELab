@@ -124,7 +124,7 @@ def test_math_variables_and_symbolic_g_do_not_false_positive():
     assert res_math["ok"] is True
 
 
-def test_numerical_pi_requires_declared_constant():
+def test_numerical_pi_only_enforced_when_approximation_declared():
     script = textwrap.dedent(
         """
         import sympy as sp
@@ -135,16 +135,49 @@ def test_numerical_pi_requires_declared_constant():
         }
         """
     )
-    res_missing = run_sandbox_job(
+    # Exact mathematical sp.pi does not require "pi" in declared_constants.
+    res_exact = run_sandbox_job(
         {"script": script, "question_type": "numerical", "declared_constants": {}}
     )
-    assert res_missing["ok"] is False
-    assert res_missing["error_type"] == "PhysicalConstantError"
+    assert res_exact["ok"] is True
+
+    # Explicitly declaring a numeric approximation (3.14) enforces consistency.
+    res_unevaluated_approx = run_sandbox_job(
+        {"script": script, "question_type": "numerical", "declared_constants": {"pi": 3.14}}
+    )
+    assert res_unevaluated_approx["ok"] is False
+    assert res_unevaluated_approx["error_type"] == "PhysicalConstantError"
 
     res_ok = run_sandbox_job(
         {"script": script, "question_type": "numerical", "declared_constants": {"pi": 3.14159265}}
     )
     assert res_ok["ok"] is True
+
+
+def test_symbolic_electrostatics_sp_pi_passes_without_pi_in_declared_constants():
+    from validators import validate_sympy_verification
+
+    q, r, eps0 = sp.symbols("q r epsilon_0", positive=True)
+    field_a = q / (4 * sp.pi * eps0 * r**2)
+    field_b = q / (2 * sp.pi * eps0 * r**2)
+    field_c = q / (4 * sp.pi * eps0 * r)
+    field_d = q / (8 * sp.pi * eps0 * r**2)
+
+    out = validate_sympy_verification(
+        question_type="single_choice",
+        correct_answer="A",
+        options={"A": field_a, "B": field_b, "C": field_c, "D": field_d},
+        declared_constants={},
+        constants_used={"pi": sp.pi},
+        symbols_map={"q": q, "r": r, "epsilon_0": eps0},
+        chapter="Electrostatics",
+        script="E = q / (4 * sp.pi * epsilon_0 * r**2)",
+    )
+    assert out["constants_verified"] is True
+    assert "pi" not in out["declared_constants"]
+
+    with pytest.raises(PhysicalConstantError):
+        verify_physical_constants({"pi": 3.14}, constants_used={"pi": 22.0 / 7.0})
 
 
 def test_numerical_tolerance_validation_rules():

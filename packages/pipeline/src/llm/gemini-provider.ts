@@ -272,8 +272,9 @@ const RepairedDraftPayloadSchema: z.ZodType<RepairedDraftPayload> = z.object({
   repairSummary: z.string().trim().min(1),
 });
 
-function createRepairPayloadSchemaWithFallbackDifficulty(
+export function createRepairPayloadSchemaWithFallbackDifficulty(
   fallbackDifficulty: QuestionDraft['difficulty'],
+  frozenSympyOriginalSpec?: VerificationModelSpec | null,
 ): z.ZodType<RepairedDraftPayload> {
   return z.preprocess((raw) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -287,6 +288,18 @@ function createRepairPayloadSchemaWithFallbackDifficulty(
         draftRec.difficulty = fallbackDifficulty;
       }
       rec.draft = draftRec;
+    }
+    if (
+      frozenSympyOriginalSpec &&
+      rec.updatedVerificationSpec &&
+      typeof rec.updatedVerificationSpec === 'object' &&
+      !Array.isArray(rec.updatedVerificationSpec)
+    ) {
+      const specRec = rec.updatedVerificationSpec as Record<string, unknown>;
+      rec.updatedVerificationSpec = {
+        ...frozenSympyOriginalSpec,
+        diagram_primitives: specRec.diagram_primitives,
+      };
     }
     return rec;
   }, RepairedDraftPayloadSchema);
@@ -2159,6 +2172,29 @@ export function createGeminiProviders(
           ? { rendered_diagram_labels: renderedDiagramLabels }
           : {}),
       });
+      const frozenSympyBaseSpec: VerificationModelSpec | null =
+        input.failureStage === 'stage3_vlm_consistency' &&
+        input.previousDraft.verification_route === 'sympy'
+          ? input.originalModelSpec?.verification_route === 'sympy'
+            ? input.originalModelSpec
+            : input.previousDraft.verification_script.trim().length > 0
+              ? {
+                  verification_route: 'sympy',
+                  question_type: input.previousDraft.question_type,
+                  sub_branch: input.previousDraft.sub_branch,
+                  chapter: input.previousDraft.chapter,
+                  verification_script: input.previousDraft.verification_script,
+                  declared_constants: input.previousDraft.declared_constants,
+                  numerical_tolerance: input.previousDraft.numerical_tolerance ?? null,
+                  expected_sanity_checks: [],
+                  correct_answer_preview: input.previousDraft.correct_answer,
+                  ...(input.previousDraft.options !== null
+                    ? { options_preview: input.previousDraft.options }
+                    : {}),
+                  modeling_notes: 'Frozen SymPy verification model from verified draft.',
+                }
+              : null
+          : null;
       const res = await invokeStructured({
         model: repairModel,
         role: 'repair',
@@ -2171,7 +2207,10 @@ export function createGeminiProviders(
           REPAIR_DRAFT_PAYLOAD_CONTRACT,
         ].join('\n'),
         contents: JSON.stringify(sanitizedRepairPayload),
-        schema: createRepairPayloadSchemaWithFallbackDifficulty(fallbackDifficulty),
+        schema: createRepairPayloadSchemaWithFallbackDifficulty(
+          fallbackDifficulty,
+          frozenSympyBaseSpec,
+        ),
         temperature: 0.15,
         ctx,
       });

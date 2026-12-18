@@ -58,6 +58,7 @@ export interface RepairVerificationContext {
   readonly previousDraft?: QuestionDraft;
   readonly failureStage?: string;
   readonly updatedVerificationSpec?: VerificationModelSpec;
+  readonly updatedDiagramPrimitives?: Record<string, unknown> | null;
   readonly repairSummary: string;
   readonly costTracker: QuestionCostTracker;
 }
@@ -126,6 +127,7 @@ export interface RunRepairLoopInput {
   originalModelSpec?: VerificationModelSpec | null;
   initialDiagramPrimitives?: Record<string, unknown> | null;
   requiresDiagram?: boolean;
+  freezeVerifiedMathOnVlmRepair?: boolean;
   providers: Pick<PipelineProviders, 'generator'>;
   costTracker: QuestionCostTracker;
   verifyCandidate: RepairVerifierFn;
@@ -1025,13 +1027,46 @@ export async function runRepairLoop(
         }
       }
 
-      currentDraft = parsedRepairedDraft;
-      latestSpec = repairRes.data.updatedVerificationSpec ?? latestSpec;
-      if (isNonEmptyDiagramPrimitives(latestSpec?.diagram_primitives)) {
-        latestDiagramPrimitives = latestSpec!.diagram_primitives as Record<string, unknown>;
-      }
-      if (repairRes.data.updatedVerificationSpec && !effectiveOriginalSpec) {
-        effectiveOriginalSpec = repairRes.data.updatedVerificationSpec;
+      const freezeSympyVlmMath =
+        stageBeforeAttempt === 'stage3_vlm_consistency' &&
+        draftBeforeAttempt.verification_route === 'sympy' &&
+        (input.freezeVerifiedMathOnVlmRepair ?? true);
+
+      if (freezeSympyVlmMath) {
+        currentDraft = QuestionDraftSchema.parse({
+          ...parsedRepairedDraft,
+          options: draftBeforeAttempt.options,
+          correct_answer: draftBeforeAttempt.correct_answer,
+          numerical_tolerance: draftBeforeAttempt.numerical_tolerance,
+          declared_constants: draftBeforeAttempt.declared_constants,
+          verification_script: draftBeforeAttempt.verification_script,
+          verification_output: draftBeforeAttempt.verification_output,
+          distractors_verified: draftBeforeAttempt.distractors_verified,
+        });
+        const incomingPrimitives = repairRes.data.updatedVerificationSpec?.diagram_primitives;
+        const baseSpec = effectiveOriginalSpec ?? latestSpec ?? null;
+        if (baseSpec) {
+          latestSpec =
+            incomingPrimitives !== undefined
+              ? { ...baseSpec, diagram_primitives: incomingPrimitives }
+              : baseSpec;
+        } else {
+          latestSpec = undefined;
+        }
+        if (isNonEmptyDiagramPrimitives(incomingPrimitives)) {
+          latestDiagramPrimitives = incomingPrimitives as Record<string, unknown>;
+        } else if (isNonEmptyDiagramPrimitives(latestSpec?.diagram_primitives)) {
+          latestDiagramPrimitives = latestSpec!.diagram_primitives as Record<string, unknown>;
+        }
+      } else {
+        currentDraft = parsedRepairedDraft;
+        latestSpec = repairRes.data.updatedVerificationSpec ?? latestSpec;
+        if (isNonEmptyDiagramPrimitives(latestSpec?.diagram_primitives)) {
+          latestDiagramPrimitives = latestSpec!.diagram_primitives as Record<string, unknown>;
+        }
+        if (repairRes.data.updatedVerificationSpec && !effectiveOriginalSpec) {
+          effectiveOriginalSpec = repairRes.data.updatedVerificationSpec;
+        }
       }
       repairSummary = repairRes.data.repairSummary;
     } catch (err) {
@@ -1096,6 +1131,7 @@ export async function runRepairLoop(
         previousDraft: draftBeforeAttempt,
         failureStage: stageBeforeAttempt,
         updatedVerificationSpec: latestSpec,
+        updatedDiagramPrimitives: latestDiagramPrimitives,
         repairSummary,
         costTracker: input.costTracker,
       });

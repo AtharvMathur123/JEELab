@@ -130,6 +130,37 @@ describe('Task 3.7 (structural): Stage 4 Structural Validator', () => {
     expect(unmentionedRes.passed).toBe(false);
     expect(unmentionedRes.constants_explicit).toBe(false);
 
+    const exactLatexPiDraft = createMockQuestionDraft({
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      statement: 'Find the electric field magnitude $E = \\frac{q}{4\\pi\\varepsilon_0 r^2}$ at distance $r$.',
+      declared_constants: { pi: Math.PI },
+    });
+    const exactLatexPiRes = await validateQuestionStructure({ draft: exactLatexPiDraft });
+    expect(exactLatexPiRes.constants_explicit).toBe(true);
+    expect(exactLatexPiRes.passed).toBe(true);
+
+    const exactUnicodePiDraft = createMockQuestionDraft({
+      sub_branch: 'math',
+      chapter: 'Definite Integration',
+      statement: 'Evaluate the integral for circumference $C = 2πr$ with $r > 0$.',
+      declared_constants: { pi: 3.14159265 },
+    });
+    const exactUnicodePiRes = await validateQuestionStructure({ draft: exactUnicodePiDraft });
+    expect(exactUnicodePiRes.constants_explicit).toBe(true);
+    expect(exactUnicodePiRes.passed).toBe(true);
+
+    const explicitPiMissingDeclared = createMockQuestionDraft({
+      sub_branch: 'physics',
+      statement: 'Find the area of the circular loop (take $\\pi = 3.14$).',
+      declared_constants: {},
+    });
+    const explicitPiMissingRes = await validateQuestionStructure({
+      draft: explicitPiMissingDeclared,
+    });
+    expect(explicitPiMissingRes.passed).toBe(false);
+    expect(explicitPiMissingRes.constants_explicit).toBe(false);
+
     const badNumerical = {
       ...createMockQuestionDraft({
         question_type: 'numerical',

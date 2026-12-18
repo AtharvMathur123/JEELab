@@ -81,7 +81,6 @@ PHYSICAL_CONSTANT_SIGNATURES: dict[str, tuple[tuple[float, float], ...]] = {
     "sigma": ((5.66e-8, 5.68e-8),),
     "F": ((96400.0, 96550.0),),
     "e": ((1.59e-19, 1.61e-19),),
-    "pi": ((3.139, 3.143), (22.0 / 7.0 - 1e-4, 22.0 / 7.0 + 1e-4)),
 }
 
 SYMPY_CALLABLES: dict[str, Any] = {
@@ -1192,6 +1191,8 @@ def inspect_script_physical_constants(
                 or _matches_physical_signature("a_0", num_val)
             ):
                 detected[name] = num_val
+        elif name == "pi" and name in declared_keys:
+            detected[name] = num_val
         elif _matches_physical_signature(name, num_val):
             detected[name] = num_val
         elif is_physics_ctx and name == "g":
@@ -1887,13 +1888,15 @@ def validate_sympy_verification(
 
     if (
         question_type == "numerical"
+        and "pi" in verified_constants
+        and not math.isclose(verified_constants["pi"], math.pi, rel_tol=1e-6, abs_tol=1e-6)
         and parsed_ans_expr is not None
         and isinstance(parsed_ans_expr, sp.Basic)
         and parsed_ans_expr.has(sp.pi)
-        and "pi" not in verified_constants
     ):
         raise PhysicalConstantError(
-            "Numerical answer depends on 'pi', which must be explicitly declared in declared_constants"
+            "Numerical answer leaves symbolic 'pi' unevaluated even though a numeric approximation "
+            f"({verified_constants['pi']}) was declared in declared_constants"
         )
 
     verified_tolerance = verify_numerical_tolerance(

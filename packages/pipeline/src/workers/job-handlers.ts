@@ -1629,6 +1629,8 @@ export function createPipelineJobHandlers(
           initialDiagramPrimitives:
             (state.diagramPrimitives as Record<string, unknown> | null | undefined) ?? null,
           requiresDiagram: initialRequiresSympyDiagram,
+          freezeVerifiedMathOnVlmRepair:
+            hasSubjectGateLog && composition.verification_route === 'sympy',
           providers: deps.providers,
           costTracker: tracker,
           stateStore: deps.questionStore.repairStore,
@@ -1638,11 +1640,18 @@ export function createPipelineJobHandlers(
             previousDraft,
             failureStage,
             updatedVerificationSpec,
+            updatedDiagramPrimitives,
             costTracker: iterTracker,
           }) => {
             let verifiedDraft = candidateDraft;
             let collectedLogs: ValidationGateLog[] = [...(state.gateLogs ?? [])];
             let candidateDiagramPrimitives = state.diagramPrimitives ?? null;
+            const frozenVerifiedDraft = previousDraft ?? draft;
+            const freezeSympyVlmDiagramRepair =
+              hasSubjectGateLog &&
+              failureStage === 'stage3_vlm_consistency' &&
+              composition.verification_route === 'sympy' &&
+              candidateDraft.verification_route === 'sympy';
             const diagramOnlyVlmRepair = isDiagramOnlyVlmRepair({
               failureStage,
               previousDraft,
@@ -1650,7 +1659,39 @@ export function createPipelineJobHandlers(
               updatedVerificationSpec,
             });
 
-            if (updatedVerificationSpec) {
+            if (freezeSympyVlmDiagramRepair) {
+              // Preserve already SymPy-verified math/options/constants/verification_output;
+              // take ONLY updatedVerificationSpec.diagram_primitives and skip full math/option re-verification.
+              verifiedDraft = QuestionDraftSchema.parse({
+                ...candidateDraft,
+                options: frozenVerifiedDraft.options,
+                correct_answer: frozenVerifiedDraft.correct_answer,
+                numerical_tolerance: frozenVerifiedDraft.numerical_tolerance,
+                declared_constants: frozenVerifiedDraft.declared_constants,
+                verification_script: frozenVerifiedDraft.verification_script,
+                verification_output: frozenVerifiedDraft.verification_output,
+                distractors_verified: frozenVerifiedDraft.distractors_verified,
+              });
+              const repairedPrimitives =
+                updatedVerificationSpec?.diagram_primitives ?? updatedDiagramPrimitives;
+              if (
+                initialRequiresSympyDiagram &&
+                repairedPrimitives !== undefined &&
+                !isNonEmptyDiagramPrimitives(repairedPrimitives)
+              ) {
+                throw new SympyVerificationError(
+                  `stage4_repair cannot strip or empty diagram_primitives on a diagram-locked ${composition.sub_branch} question`,
+                  {
+                    failureStage: 'stage4_repair_diagram_policy',
+                    errorType: 'ValidationError',
+                  },
+                );
+              }
+              if (isNonEmptyDiagramPrimitives(repairedPrimitives)) {
+                candidateDiagramPrimitives =
+                  repairedPrimitives as unknown as SympyDiagramPrimitivesSpec;
+              }
+            } else if (updatedVerificationSpec) {
               if (updatedVerificationSpec.verification_route === 'sympy') {
                 if (
                   initialRequiresSympyDiagram &&
@@ -1852,6 +1893,22 @@ export function createPipelineJobHandlers(
               );
             }
 
+            const modelSpecForStage3 = freezeSympyVlmDiagramRepair
+              ? state.modelSpec
+                ? {
+                    ...state.modelSpec,
+                    ...(candidateDiagramPrimitives
+                      ? {
+                          diagram_primitives: candidateDiagramPrimitives as unknown as Record<
+                            string,
+                            unknown
+                          >,
+                        }
+                      : {}),
+                  }
+                : null
+              : (updatedVerificationSpec ?? state.modelSpec);
+
             // Re-run Stage 3 Diagram & VLM check and full Stage 4 gates
             const s3 = await runStage3ChecksForDraft({
               questionId,
@@ -1859,7 +1916,7 @@ export function createPipelineJobHandlers(
               requiresDiagram: initialRequiresSympyDiagram,
               diagramPrimitives: candidateDiagramPrimitives,
               rdkitSpec: state.rdkitSpec,
-              modelSpec: updatedVerificationSpec ?? state.modelSpec,
+              modelSpec: modelSpecForStage3,
               costTracker: iterTracker,
               deps,
             });

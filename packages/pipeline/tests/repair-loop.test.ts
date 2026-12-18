@@ -12,8 +12,9 @@ import {
   QuestionBudgetExceededError,
   QuestionCostTracker,
 } from '../src/llm/cost-tracker.js';
+import { createRepairPayloadSchemaWithFallbackDifficulty } from '../src/llm/gemini-provider.js';
 import { createMockProviders } from '../src/llm/mock-providers.js';
-import type { RepairDraftInput } from '../src/llm/provider.js';
+import type { RepairDraftInput, VerificationModelSpec } from '../src/llm/provider.js';
 import {
   createInMemoryIdeationDataSource,
   type SqlQueryable,
@@ -2330,5 +2331,255 @@ describe('Task 3.9: Cost-Bounded 3-Iteration Verifier-Guided Repair Loop', () =>
     expect(solverASpy).toHaveBeenCalledTimes(1);
     expect(solverBSpy).toHaveBeenCalledTimes(1);
     expect(queues.publish.add).toHaveBeenCalledTimes(1);
+  });
+
+  it('freezes verified math, options, and verification_script during stage3_vlm_consistency repair even when repairDraft mutates options_preview or omits verification_script', async () => {
+    const qId = randomUUID();
+    const comp = createMockIdeationComposition({
+      questionId: qId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'single_choice',
+    });
+    const originalPrimitives = {
+      width: 520,
+      height: 320,
+      primitives: [{ type: 'circle', cx: 260, cy: 160, r: 40, label: 'q' }],
+    };
+    const updatedPrimitives = {
+      width: 520,
+      height: 340,
+      primitives: [
+        { type: 'circle', cx: 260, cy: 170, r: 40 },
+        { type: 'text', x: 315, y: 150, text: '+q' },
+      ],
+    };
+    const verifiedScript =
+      'import sympy as sp\nE = sp.Symbol("E")\nRESULT = {"correct_answer": "A", "options": {"A": "q/(4*pi*epsilon_0*r**2)", "B": "q/(2*pi*epsilon_0*r**2)", "C": "q/(4*pi*epsilon_0*r)", "D": "q/(8*pi*epsilon_0*r**2)"}, "constants_used": {}}';
+    const originalModelSpec: VerificationModelSpec = {
+      verification_route: 'sympy',
+      question_type: 'single_choice',
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      verification_script: verifiedScript,
+      declared_constants: {},
+      numerical_tolerance: null,
+      expected_sanity_checks: ['field positive'],
+      correct_answer_preview: 'A',
+      options_preview: {
+        A: 'q/(4*pi*epsilon_0*r**2)',
+        B: 'q/(2*pi*epsilon_0*r**2)',
+        C: 'q/(4*pi*epsilon_0*r)',
+        D: 'q/(8*pi*epsilon_0*r**2)',
+      },
+      diagram_primitives: originalPrimitives,
+      modeling_notes: 'Point charge electrostatics setup.',
+    };
+    const initialDraft = createMockQuestionDraft({
+      batch_id: comp.batchId,
+      sub_branch: 'physics',
+      chapter: 'Electrostatics',
+      question_type: 'single_choice',
+      statement: 'A point charge $q$ is at origin. Find the electric field at distance $r$.',
+      options: [
+        { key: 'A', text: '$\\frac{q}{4\\pi\\varepsilon_0 r^2}$' },
+        { key: 'B', text: '$\\frac{q}{2\\pi\\varepsilon_0 r^2}$', misconception: 'Factor 2' },
+        { key: 'C', text: '$\\frac{q}{4\\pi\\varepsilon_0 r}$', misconception: 'Wrong power of r' },
+        { key: 'D', text: '$\\frac{q}{8\\pi\\varepsilon_0 r^2}$', misconception: 'Factor 8' },
+      ],
+      correct_answer: 'A',
+      numerical_tolerance: null,
+      declared_constants: {},
+      verification_script: verifiedScript,
+      verification_output: {
+        status: 'passed',
+        correct_keys: 'A',
+        constants_verified: true,
+      },
+      distractors_verified: true,
+      diagram_source: '<svg viewBox="0 0 520 320"><circle cx="260" cy="160" r="40"/></svg>',
+    });
+
+    // Verify Gemini repair schema merges only diagram_primitives onto frozen SymPy spec
+    // even when updatedVerificationSpec omits verification_script and mutates options_preview.
+    const schema = createRepairPayloadSchemaWithFallbackDifficulty('hard', originalModelSpec);
+    const parsedFromSchema = schema.parse({
+      draft: initialDraft,
+      updatedVerificationSpec: {
+        diagram_primitives: updatedPrimitives,
+        options_preview: { A: '\\frac{q}{4\\pi\\varepsilon_0 r^2}' },
+        declared_constants: { g: 9.8 },
+      },
+      repairSummary: 'Moved +q label outside circle.',
+    });
+    expect(parsedFromSchema.updatedVerificationSpec?.verification_script).toBe(verifiedScript);
+    expect(parsedFromSchema.updatedVerificationSpec?.options_preview).toEqual(
+      originalModelSpec.options_preview,
+    );
+    expect(parsedFromSchema.updatedVerificationSpec?.declared_constants).toEqual({});
+    expect(parsedFromSchema.updatedVerificationSpec?.diagram_primitives).toEqual(updatedPrimitives);
+
+    const wrapProseSpy = vi.fn(async () => initialDraft);
+    const vlmSpy = vi.fn(() => ({
+      passed: true,
+      labels_match: true,
+      angles_and_geometry_match: true,
+      stereocenters_match: true,
+      has_visual_overlap: false,
+      critique: 'Label +q is clear and unobstructed.',
+      issues: [],
+    }));
+    const solverASpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_a', final_answer: 'A' }),
+    );
+    const solverBSpy = vi.fn(() =>
+      createMockSolverPayload({ solver_id: 'solver_b', final_answer: 'A' }),
+    );
+    const freshSvg =
+      '<svg viewBox="0 0 520 340"><circle cx="260" cy="170" r="40"/><text x="315" y="150">+q</text></svg>';
+    const baseSympyRepl = createMockPassingSympyRepl();
+    const sympySandboxSpy = vi.fn(
+      async (sandboxInput: Record<string, unknown>): Promise<SympySandboxExecutionResult> => {
+        if (sandboxInput.options !== undefined) {
+          throw new Error('Unexpected SymPy option math re-verification during VLM diagram repair');
+        }
+        const res = await baseSympyRepl();
+        if (!res.ok) {
+          return res;
+        }
+        return {
+          ...res,
+          diagram_svg: freshSvg,
+        };
+      },
+    );
+
+    const providers = createMockProviders({
+      wrapVerifiedProblemProse: wrapProseSpy,
+      repairDraft: (input) => ({
+        // Mutate math fields and options_preview while omitting verification_script on updatedVerificationSpec
+        draft: {
+          ...input.previousDraft,
+          correct_answer: 'B',
+          declared_constants: { g: 9.8 },
+          verification_script: 'BROKEN_SCRIPT = 1/0',
+          verification_output: { status: 'corrupted' },
+          options: [
+            { key: 'A', text: '$0$' },
+            { key: 'B', text: '$1$' },
+          ],
+        },
+        updatedVerificationSpec: {
+          diagram_primitives: updatedPrimitives,
+          options_preview: { A: '\\broken{latex' },
+          declared_constants: { g: 9.8 },
+        } as unknown as VerificationModelSpec,
+        repairSummary: 'Adjusted label coordinates for +q.',
+      }),
+      verifyDiagramConsistency: vlmSpy,
+      solveBlindA: solverASpy,
+      solveBlindB: solverBSpy,
+    });
+
+    const batchRepo = createInMemoryBatchRepository();
+    await batchRepo.createBatch({
+      id: comp.batchId,
+      enqueued: 1,
+      maxCostUsd: 2.0,
+      maxFailureRate: 0.8,
+    });
+    const questionStore = createInMemoryPipelineQuestionStore();
+    await questionStore.ensureDraftQuestion({
+      questionId: qId,
+      batchId: comp.batchId,
+      composition: comp,
+    });
+
+    const queues = Object.fromEntries(
+      PIPELINE_QUEUE_NAMES.map((stage) => [
+        stage,
+        {
+          name: stage,
+          add: vi.fn(async () => ({ id: `${stage}-${randomUUID()}` })),
+          pause: vi.fn(async () => undefined),
+          getWaiting: vi.fn(async () => []),
+          getDelayed: vi.fn(async () => []),
+        },
+      ]),
+    ) as unknown as PipelineQueueMap;
+
+    const handlers = createPipelineJobHandlers({
+      providers,
+      batchRepository: batchRepo,
+      questionStore,
+      ideationDataSource: createInMemoryIdeationDataSource({
+        concepts: comp.selected_concepts,
+        blueprints: [comp.blueprint],
+      }),
+      similarityDataSource: createInMemorySimilarityDataSource({
+        pyqEmbeddings: [],
+        publishedQuestions: [],
+      }),
+      queues,
+      sandboxExecutors: { runSympySandbox: sympySandboxSpy },
+    });
+
+    const repairRes = await handlers.repair!({
+      id: 'repair-frozen-vlm-math',
+      data: {
+        batchId: comp.batchId,
+        questionId: qId,
+        stage: 'repair',
+        sub_branch: 'physics',
+        question_type: 'single_choice',
+        chapter: 'Electrostatics',
+        repairAttempt: 1,
+        data: {
+          composition: comp,
+          draft: initialDraft,
+          modelSpec: originalModelSpec,
+          diagramPrimitives: originalPrimitives,
+          requiresDiagram: true,
+          currentStatus: 'draft',
+          gateLogs: [
+            { question_id: qId, gate_name: 'subject_verifier' as const, passed: true, details: {} },
+          ],
+          repairFeedback: {
+            failureStage: 'stage3_vlm_consistency',
+            feedback: 'Label +q overlapped circle perimeter.',
+            traceback: null,
+          },
+        },
+      },
+      attemptsMade: 0,
+    } as never);
+
+    expect(repairRes).toMatchObject({ stage: 'repair', repaired: true });
+    expect(wrapProseSpy).not.toHaveBeenCalled();
+    const diagramRenderCalls = sympySandboxSpy.mock.calls.filter(
+      ([input]) => input.diagram_primitives !== undefined,
+    );
+    expect(diagramRenderCalls).toHaveLength(1);
+    expect(diagramRenderCalls[0]![0].diagram_primitives).toEqual(updatedPrimitives);
+    expect(sympySandboxSpy.mock.calls.filter(([input]) => input.options !== undefined)).toHaveLength(
+      0,
+    );
+    expect(sympySandboxSpy).toHaveBeenCalledTimes(3); // 1 Stage 3 SVG render + 2 Dual-Solver REPL calls
+    expect(vlmSpy).toHaveBeenCalledTimes(1);
+    expect(solverASpy).toHaveBeenCalledTimes(1);
+    expect(solverBSpy).toHaveBeenCalledTimes(1);
+    expect(queues.publish.add).toHaveBeenCalledTimes(1);
+
+    const publishJobData = (
+      (queues.publish.add as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1] as {
+        data: { draft: typeof initialDraft };
+      }
+    ).data;
+    expect(publishJobData.draft.correct_answer).toBe('A');
+    expect(publishJobData.draft.options).toEqual(initialDraft.options);
+    expect(publishJobData.draft.verification_script).toBe(verifiedScript);
+    expect(publishJobData.draft.declared_constants).toEqual({});
+    expect(publishJobData.draft.verification_output).toEqual(initialDraft.verification_output);
+    expect(publishJobData.draft.diagram_source).toBe(freshSvg);
   });
 });
