@@ -67,7 +67,7 @@ export function ReviewQueuePage() {
 
         <div className="mt-6">
           <Link
-            to="/"
+            to="/practice"
             className="inline-flex items-center rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-400"
           >
             Back to Practice Arena

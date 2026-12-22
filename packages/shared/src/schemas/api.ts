@@ -153,6 +153,76 @@ export const LeaderboardResponseSchema = z.object({
 });
 export type LeaderboardResponse = z.infer<typeof LeaderboardResponseSchema>;
 
+/** Published question counts per chapter. Public: holds nothing about any student. */
+export const QuestionCoverageResponseSchema = z.object({
+  total: z.number().int().nonnegative(),
+  chapters: z.array(
+    z.object({
+      subject: SubjectSchema,
+      sub_branch: SubBranchSchema,
+      chapter: z.string().min(1),
+      total: z.number().int().positive(),
+    }),
+  ),
+});
+export type QuestionCoverageResponse = z.infer<typeof QuestionCoverageResponseSchema>;
+
+export const PROGRESS_ACTIVITY_DAYS = 14;
+export const PROGRESS_REDO_LIMIT = 5;
+
+export const StudentProgressQuerySchema = z.object({
+  /** IANA time zone used to decide which day an answer belongs to. */
+  tz: z
+    .string()
+    .trim()
+    .max(64)
+    .refine((value) => {
+      try {
+        new Intl.DateTimeFormat('en', { timeZone: value });
+        return /^[A-Za-z]/.test(value);
+      } catch {
+        return false;
+      }
+    }, 'Unknown time zone')
+    .default('Asia/Kolkata'),
+});
+export type StudentProgressQuery = z.infer<typeof StudentProgressQuerySchema>;
+
+/**
+ * One student's standing on published questions. A question counts once, by its
+ * latest answer, so a mistake that is later solved moves from wrong to correct.
+ */
+export const StudentProgressResponseSchema = z.object({
+  correct: z.number().int().nonnegative(),
+  wrong: z.number().int().nonnegative(),
+  chapters: z.array(
+    z.object({
+      sub_branch: SubBranchSchema,
+      chapter: z.string().min(1),
+      correct: z.number().int().nonnegative(),
+      wrong: z.number().int().nonnegative(),
+    }),
+  ),
+  /** Every answer given on each of the last 14 days, oldest day first. */
+  daily: z.array(
+    z.object({
+      date: z.iso.date(),
+      correct: z.number().int().nonnegative(),
+      wrong: z.number().int().nonnegative(),
+    }),
+  ),
+  /** Questions whose latest answer is wrong, most recent first. */
+  redo: z.array(
+    z.object({
+      question_id: z.uuid(),
+      subject: SubjectSchema,
+      chapter: z.string().min(1),
+      statement: z.string().min(1),
+    }),
+  ),
+});
+export type StudentProgressResponse = z.infer<typeof StudentProgressResponseSchema>;
+
 export const CreateFlagRequestSchema = z.object({
   reason: FlagReasonSchema,
   details: z.string().trim().max(1000).optional(),

@@ -1,5 +1,7 @@
 import type { AuthUser, QuestionListQuery } from '@jeelab/shared';
+import { SUBJECTS } from '@jeelab/shared';
 import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import type { AuthMode } from '../components/AuthModal';
 import { FilterBar } from '../components/FilterBar';
 import { MathText } from '../components/MathText';
@@ -13,11 +15,16 @@ export interface PracticeArenaPageProps {
 }
 
 export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) {
-  const [filters, setFilters] = useState<Partial<QuestionListQuery>>({
+  // The dashboard links here with ?subject=, ?chapter= and ?question= as a starting point.
+  const [searchParams] = useSearchParams();
+  const [filters, setFilters] = useState<Partial<QuestionListQuery>>(() => ({
+    subject: SUBJECTS.find((subject) => subject === searchParams.get('subject')),
+    chapter: searchParams.get('chapter') ?? undefined,
     page: 1,
     limit: 20,
-  });
+  }));
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
+  const [linkedQuestionId, setLinkedQuestionId] = useState(() => searchParams.get('question'));
   const [quarantineNotice, setQuarantineNotice] = useState<string | null>(null);
 
   const questionsQuery = useQuestions(filters);
@@ -25,7 +32,7 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
   const activeQuestionId =
     selectedQuestionId && items.some((item) => item.id === selectedQuestionId)
       ? selectedQuestionId
-      : (items[0]?.id ?? null);
+      : (linkedQuestionId ?? items[0]?.id ?? null);
 
   const detailQuery = useQuestion(activeQuestionId);
 
@@ -34,12 +41,17 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
   const totalCount = questionsQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / pageLimit));
 
+  const changePage = (page: number) => {
+    setLinkedQuestionId(null);
+    setFilters((prev) => ({ ...prev, page }));
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Student Practice Arena
+            Practice
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
             Solve verified JEE Advanced problems across Physics, Chemistry, and Mathematics.
@@ -53,6 +65,7 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
         filters={filters}
         onChange={(next) => {
           setQuarantineNotice(null);
+          setLinkedQuestionId(null);
           setFilters(next);
         }}
       />
@@ -158,7 +171,7 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
               <button
                 type="button"
                 disabled={currentPage <= 1}
-                onClick={() => setFilters((prev) => ({ ...prev, page: currentPage - 1 }))}
+                onClick={() => changePage(currentPage - 1)}
                 className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Previous
@@ -169,7 +182,7 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
               <button
                 type="button"
                 disabled={currentPage >= totalPages}
-                onClick={() => setFilters((prev) => ({ ...prev, page: currentPage + 1 }))}
+                onClick={() => changePage(currentPage + 1)}
                 className="rounded-md border border-slate-300 px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 Next
@@ -203,6 +216,7 @@ export function PracticeArenaPage({ user, onOpenAuth }: PracticeArenaPageProps) 
               onRequireAuth={onOpenAuth}
               onAutoQuarantined={() => {
                 setSelectedQuestionId(null);
+                setLinkedQuestionId(null);
                 setQuarantineNotice(
                   'That question reached 2 active flags, was auto-quarantined by the database trigger, and has been hidden from the practice queue.',
                 );

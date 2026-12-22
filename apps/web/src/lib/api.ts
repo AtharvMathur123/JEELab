@@ -10,11 +10,13 @@ import {
   OAuthRequestSchema,
   PaginatedQuestionsResponseSchema,
   PublicQuestionDetailSchema,
+  QuestionCoverageResponseSchema,
   QuestionSolutionResponseSchema,
   SaveMockTestResponseRequestSchema,
   SaveMockTestResponseResultSchema,
   SignupRequestSchema,
   StartMockTestResponseSchema,
+  StudentProgressResponseSchema,
   SubmitAnswerRequestSchema,
   SubmitAnswerResponseSchema,
   SubmitMockTestResponseSchema,
@@ -31,12 +33,14 @@ import {
   type OAuthRequest,
   type PaginatedQuestionsResponse,
   type PublicQuestionDetail,
+  type QuestionCoverageResponse,
   type QuestionListQuery,
   type QuestionSolutionResponse,
   type SaveMockTestResponseRequest,
   type SaveMockTestResponseResult,
   type SignupRequest,
   type StartMockTestResponse,
+  type StudentProgressResponse,
   type SubmitAnswerRequest,
   type SubmitAnswerResponse,
   type SubmitMockTestResponse,
@@ -265,6 +269,25 @@ export async function getMyStats(signal?: AbortSignal): Promise<UserStats> {
     method: 'GET',
     signal,
     schema: UserStatsSchema,
+  });
+}
+
+export async function getQuestionCoverage(
+  signal?: AbortSignal,
+): Promise<QuestionCoverageResponse> {
+  return requestJson('/api/v1/coverage', {
+    method: 'GET',
+    signal,
+    schema: QuestionCoverageResponseSchema,
+  });
+}
+
+export async function getMyProgress(signal?: AbortSignal): Promise<StudentProgressResponse> {
+  return requestJson('/api/v1/progress', {
+    method: 'GET',
+    params: { tz: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    signal,
+    schema: StudentProgressResponseSchema,
   });
 }
 

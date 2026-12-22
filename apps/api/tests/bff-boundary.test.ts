@@ -94,6 +94,7 @@ describe('Task 4.5: BFF Boundary Audit (Section 5 Rules 7 & 10)', () => {
         payload: { selected_answer: 'A', time_spent_seconds: 10 },
       },
       { method: 'GET', url: '/api/v1/stats/me' },
+      { method: 'GET', url: '/api/v1/progress' },
       { method: 'GET', url: '/api/v1/leaderboard' },
       {
         method: 'POST',

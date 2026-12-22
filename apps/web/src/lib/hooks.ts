@@ -26,9 +26,11 @@ import {
   getHealth,
   getLeaderboard,
   getMockTestAttempt,
+  getMyProgress,
   getMyStats,
   getOptionalMe,
   getQuestionById,
+  getQuestionCoverage,
   getQuestionSolution,
   listMockTests,
   listQuestions,
@@ -48,12 +50,14 @@ export const queryKeys = {
   },
   questions: {
     all: ['questions'] as const,
+    coverage: ['questions', 'coverage'] as const,
     list: (filters: Partial<QuestionListQuery>) => ['questions', 'list', filters] as const,
     detail: (id: string) => ['questions', 'detail', id] as const,
     solution: (id: string) => ['questions', 'solution', id] as const,
   },
   stats: {
     me: ['stats', 'me'] as const,
+    progress: ['stats', 'progress'] as const,
     leaderboard: (limit: number) => ['stats', 'leaderboard', limit] as const,
   },
   tests: {
@@ -88,6 +92,7 @@ export function useLogin() {
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.auth.me, data.user);
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.stats.progress });
       void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
     },
   });
@@ -100,6 +105,7 @@ export function useSignup() {
     onSuccess: (data) => {
       queryClient.setQueryData(queryKeys.auth.me, data.user);
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.stats.progress });
       void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
     },
   });
@@ -112,6 +118,7 @@ export function useLogout() {
     onSuccess: () => {
       queryClient.setQueryData(queryKeys.auth.me, null);
       queryClient.removeQueries({ queryKey: queryKeys.stats.me });
+      queryClient.removeQueries({ queryKey: queryKeys.stats.progress });
       queryClient.removeQueries({ queryKey: ['stats', 'leaderboard'] });
       queryClient.removeQueries({
         predicate: (query) =>
@@ -161,6 +168,23 @@ export function useMyStats(enabled: boolean) {
   });
 }
 
+export function useQuestionCoverage() {
+  return useQuery({
+    queryKey: queryKeys.questions.coverage,
+    queryFn: ({ signal }) => getQuestionCoverage(signal),
+    staleTime: 60_000,
+  });
+}
+
+export function useMyProgress(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.stats.progress,
+    queryFn: ({ signal }) => getMyProgress(signal),
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
 export function useLeaderboard(enabled: boolean, limit = 25) {
   return useQuery({
     queryKey: queryKeys.stats.leaderboard(limit),
@@ -188,9 +212,11 @@ export function useSubmitAnswer(questionId: string) {
 
       // Immediate refetch + delayed follow-up after StatsRefreshJob's 150ms MV debounce.
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.stats.progress });
       void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
       window.setTimeout(() => {
         void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.stats.progress });
         void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
       }, 300);
     },
@@ -278,6 +304,7 @@ export function useSubmitMockTestAttempt(testId: string, attemptId: string) {
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.tests.list });
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats.me });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.stats.progress });
       void queryClient.invalidateQueries({ queryKey: ['stats', 'leaderboard'] });
     },
   });

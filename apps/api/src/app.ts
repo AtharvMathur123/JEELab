@@ -13,6 +13,7 @@ import {
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerFlagRoutes } from './routes/flags.js';
 import { registerHealthRoutes } from './routes/health.js';
+import { registerProgressRoutes } from './routes/progress.js';
 import { registerQuestionRoutes } from './routes/questions.js';
 import { registerStatsRoutes } from './routes/stats.js';
 import { registerSubmissionRoutes } from './routes/submissions.js';
@@ -23,6 +24,7 @@ import {
 } from './services/auth.service.js';
 import { FlagService } from './services/flag.service.js';
 import { GradingService } from './services/grading.service.js';
+import { ProgressService } from './services/progress.service.js';
 import { QuestionService } from './services/question.service.js';
 import { StatsService } from './services/stats.service.js';
 import { MockTestsService } from './services/tests.service.js';
@@ -98,6 +100,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const authService = new AuthService(db, env);
   const questionService = new QuestionService(db);
   const gradingService = new GradingService(db, statsRefreshJob);
+  const progressService = new ProgressService(db);
   const statsService = new StatsService(db);
   const flagService = new FlagService(db);
   const testsService = new MockTestsService(db, statsRefreshJob);
@@ -116,6 +119,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     supabaseRemoteVerifier: options.supabaseRemoteVerifier,
   });
   await registerQuestionRoutes(app, { questionService });
+  await registerProgressRoutes(app, { progressService });
   await registerSubmissionRoutes(app, { gradingService });
   await registerStatsRoutes(app, { statsService });
   await registerFlagRoutes(app, { flagService });

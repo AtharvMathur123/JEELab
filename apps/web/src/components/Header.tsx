@@ -16,31 +16,39 @@ export function Header({ user, isLoadingSession, onOpenAuth }: HeaderProps) {
   const logoutMutation = useLogout();
   const { theme, toggleTheme } = useTheme();
 
-  const isArena = location.pathname === '/';
+  const isDashboard = location.pathname === '/';
+  const isArena = location.pathname === '/practice';
   const isTests = location.pathname === '/tests' || location.pathname.startsWith('/tests/');
   const isReview = location.pathname === '/review';
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
-      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
-        <div className="flex items-center gap-6">
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-2.5 px-4 py-3 sm:px-6">
+        <div className="contents sm:flex sm:items-center sm:gap-6">
           <Link to="/" className="flex items-center gap-2.5 text-slate-900 dark:text-slate-100">
-            <span className="inline-flex size-8 items-center justify-center rounded-lg bg-indigo-600 font-mono text-sm font-bold text-white shadow-xs dark:bg-indigo-500">
-              JL
-            </span>
-            <span>
-              <span className="block text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                JEELab v2
-              </span>
-              <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Neuro-Symbolic JEE Advanced
-              </span>
-            </span>
+            <svg viewBox="0 0 32 32" className="size-8 shrink-0" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" className="fill-pen" />
+              <circle cx="24" cy="8" r="5.25" className="fill-none stroke-print-line" strokeWidth="1.5" />
+              <circle cx="8" cy="24" r="5.25" className="fill-none stroke-print-line" strokeWidth="1.5" />
+              <circle cx="24" cy="24" r="6" className="fill-pen" />
+            </svg>
+            <span className="text-xl font-bold tracking-tight">JEELab</span>
           </Link>
 
-          <nav aria-label="Primary" className="flex items-center gap-1">
+          <nav aria-label="Primary" className="order-last -mx-1 flex w-full items-center gap-1 overflow-x-auto whitespace-nowrap p-px sm:order-none sm:w-auto sm:overflow-visible">
             <Link
               to="/"
+              aria-current={isDashboard ? 'page' : undefined}
+              className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                isDashboard
+                  ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200 dark:bg-indigo-950/70 dark:text-indigo-300 dark:ring-indigo-800/70'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              Dashboard
+            </Link>
+            <Link
+              to="/practice"
               aria-current={isArena ? 'page' : undefined}
               className={`rounded-lg px-3 py-1.5 text-sm font-medium transition ${
                 isArena
@@ -48,7 +56,7 @@ export function Header({ user, isLoadingSession, onOpenAuth }: HeaderProps) {
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
               }`}
             >
-              Practice Arena
+              Practice
             </Link>
             <Link
               to="/tests"
@@ -59,7 +67,7 @@ export function Header({ user, isLoadingSession, onOpenAuth }: HeaderProps) {
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
               }`}
             >
-              Mock Tests
+              Mock tests
             </Link>
             <Link
               to="/review"
@@ -76,24 +84,12 @@ export function Header({ user, isLoadingSession, onOpenAuth }: HeaderProps) {
         </div>
 
         <div className="flex items-center gap-3">
-          {healthQuery.data && (
+          {healthQuery.data && healthQuery.data.status !== 'ok' && (
             <span
-              className={`hidden items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium sm:inline-flex ${
-                healthQuery.data.status === 'ok'
-                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800/60'
-                  : 'bg-amber-50 text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60'
-              }`}
-              title={`API ${healthQuery.data.status} • DB ${healthQuery.data.database} (${healthQuery.data.latency_ms}ms)`}
+              role="status"
+              className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:ring-amber-800/60"
             >
-              <span
-                className={`size-1.5 rounded-full ${
-                  healthQuery.data.status === 'ok'
-                    ? 'bg-emerald-500 dark:bg-emerald-400'
-                    : 'bg-amber-500 dark:bg-amber-400'
-                }`}
-                aria-hidden="true"
-              />
-              API {healthQuery.data.status === 'ok' ? 'Online' : 'Degraded'}
+              Database not responding
             </span>
           )}
 
@@ -134,7 +130,7 @@ export function Header({ user, isLoadingSession, onOpenAuth }: HeaderProps) {
             <span className="text-xs text-slate-500 dark:text-slate-400">Checking session…</span>
           ) : user ? (
             <div className="flex items-center gap-2.5">
-              <div className="text-right leading-tight">
+              <div className="hidden text-right leading-tight sm:block">
                 <span className="block text-sm font-medium text-slate-900 dark:text-slate-100">
                   {user.display_name || user.email}
                 </span>

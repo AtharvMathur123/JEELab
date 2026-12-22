@@ -3,12 +3,77 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@font-face {
+  font-family: 'Anek Latin';
+  src: url('./assets/fonts/anek-latin.woff2') format('woff2');
+  font-weight: 100 800;
+  font-stretch: 75% 125%;
+  font-display: swap;
+}
+
+@theme {
+  --font-sans: 'Anek Latin', ui-sans-serif, system-ui, sans-serif;
+
+  /* The app's accent. Existing pages use the indigo-* utilities, so the ramp is
+     re-inked here as ballpoint blue instead of renaming classes everywhere. */
+  --color-indigo-50: #eef3ff;
+  --color-indigo-100: #dce6ff;
+  --color-indigo-200: #bdd0ff;
+  --color-indigo-300: #9ab5ff;
+  --color-indigo-400: #7c9bfb;
+  --color-indigo-500: #3f66e8;
+  --color-indigo-600: #2148c7;
+  --color-indigo-700: #1a39a1;
+  --color-indigo-800: #182f7f;
+  --color-indigo-900: #172a66;
+  --color-indigo-950: #0f1a40;
+}
+
+/* Answer-sheet inks. --color-* names make them available as utilities (bg-pen, text-print). */
+@theme inline {
+  --color-sheet: var(--sheet);
+  --color-pen: var(--pen);
+  --color-miss: var(--miss);
+  --color-print: var(--print);
+  --color-print-line: var(--print-line);
+  --color-print-tint: var(--print-tint);
+}
+
 :root {
   color-scheme: light;
+  --sheet: #ffffff;
+  --pen: #2148c7;
+  --miss: #d9650b;
+  --print: #a11d57;
+  --print-line: #e39ab8;
+  --print-tint: #fcedf3;
 }
 
 :root.dark {
   color-scheme: dark;
+  --sheet: #151c31;
+  --pen: #6c8ffa;
+  --miss: #e07b2e;
+  --print: #f3a3c3;
+  --print-line: #9a5877;
+  --print-tint: #2a1f36;
+}
+
+/* Filled bubbles are inked in once, in reading order, when the sheet first appears. */
+@media (prefers-reduced-motion: no-preference) {
+  .bubble-mark {
+    animation: ink-in 260ms ease-out backwards;
+    animation-delay: calc(var(--i, 0) * 9ms);
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+}
+
+@keyframes ink-in {
+  from {
+    opacity: 0;
+    transform: scale(0.2);
+  }
 }
 
 /* Ensure KaTeX formulas inherit crisp light foreground colors inside dark containers. */

@@ -4,6 +4,7 @@ import { AuthModal, type AuthMode } from './components/AuthModal';
 import { Header } from './components/Header';
 import { useSession } from './lib/hooks';
 import { ThemeProvider } from './lib/theme';
+import { DashboardPage } from './pages/DashboardPage';
 import { MockTestPlayerPage } from './pages/MockTestPlayerPage';
 import { MockTestsPage } from './pages/MockTestsPage';
 import { PracticeArenaPage } from './pages/PracticeArenaPage';
@@ -32,6 +33,16 @@ export function App() {
           <Routes>
             <Route
               path="/"
+              element={
+                <DashboardPage
+                  user={sessionQuery.data ?? null}
+                  isLoadingSession={sessionQuery.isLoading}
+                  onOpenAuth={handleOpenAuth}
+                />
+              }
+            />
+            <Route
+              path="/practice"
               element={
                 <PracticeArenaPage
                   user={sessionQuery.data ?? null}

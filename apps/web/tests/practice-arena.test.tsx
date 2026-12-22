@@ -248,7 +248,7 @@ describe('Phase 5 Practice Arena & Review Placeholder', () => {
   });
 
   it('filters questions, submits an answer, refetches user_stats, reveals solution, and flags an issue', async () => {
-    renderAppAt('/');
+    renderAppAt('/practice');
 
     await waitFor(() => {
       expect(screen.getByText('Problems (2)')).toBeInTheDocument();
@@ -338,7 +338,7 @@ describe('Phase 5 Practice Arena & Review Placeholder', () => {
 
   it('supports login/logout and numerical submission format', async () => {
     signedIn = false;
-    renderAppAt('/');
+    renderAppAt('/practice');
 
     // Unauthenticated prompt shows sign-in button
     const signInTrigger = await screen.findByRole('button', { name: 'Sign in to track XP' });
@@ -575,7 +575,7 @@ describe('Phase 5 Practice Arena & Review Placeholder', () => {
       }),
     );
 
-    renderAppAt('/');
+    renderAppAt('/practice');
 
     // 1. multi_correct
     const checkA = await screen.findByRole('checkbox', { name: /\(A\)/i });
