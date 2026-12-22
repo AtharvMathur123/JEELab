@@ -382,6 +382,9 @@ describe('GeminiProvider adapter (@google/genai GEMINI_API_KEY & Vertex AI ADC)'
             detected_banned_topics: [],
             multi_concept_depth_score: 9,
             distractor_quality_score: 8.5,
+            linked_concepts: ['Energy conservation', 'Rolling constraint'],
+            is_pure_recall: false,
+            gives_away_answer: false,
             passed: true,
             rationale: 'Valid.',
           }),
@@ -486,6 +489,9 @@ describe('GeminiProvider adapter (@google/genai GEMINI_API_KEY & Vertex AI ADC)'
             detected_banned_topics: [],
             multi_concept_depth_score: 9,
             distractor_quality_score: 8.5,
+            linked_concepts: ['Energy conservation', 'Rolling constraint'],
+            is_pure_recall: false,
+            gives_away_answer: false,
             passed: true,
             rationale: 'Strong JEE Advanced question.',
           }),
@@ -840,6 +846,9 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
         detected_banned_topics: [],
         multi_concept_depth_score: 9,
         distractor_quality_score: 9,
+        linked_concepts: ['Energy conservation', 'Rolling constraint'],
+        is_pure_recall: false,
+        gives_away_answer: false,
         passed: true,
         rationale: 'Valid.',
       },
@@ -1343,7 +1352,7 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(capturedInstructions[1]).toContain('CRITICAL ANSWER-LEAK CHECK');
   });
 
-  it('rolls weighted JEE multi_correct cardinalities (10/45/35/10), uniform keys across question types, and min-2 paragraph prompt instructions', async () => {
+  it('rolls weighted JEE multi_correct cardinalities (10/50/40, never all four), uniform keys across question types, and min-2 paragraph prompt instructions', async () => {
     // 1. Uniform single_choice / match_list distribution
     const singleHits = new Set<string>();
     for (let i = 0; i < 4; i += 1) {
@@ -1362,17 +1371,16 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     }
     expect(singleHits).toEqual(new Set(['A', 'B', 'C', 'D']));
 
-    // 2. Weighted multi_correct cardinality table & exact bucket boundaries: 10% (size 1), 45% (size 2), 35% (size 3), 10% (size 4)
+    // 2. Weighted multi_correct cardinality table & exact bucket boundaries: 10% (size 1), 50% (size 2), 40% (size 3)
     expect(
       MULTI_CORRECT_CARDINALITY_WEIGHTS.reduce((sum, entry) => sum + entry.weight, 0),
     ).toBe(100);
-    expect(MULTI_CORRECT_KEY_COMBINATIONS).toHaveLength(15);
+    expect(MULTI_CORRECT_KEY_COMBINATIONS).toHaveLength(14);
 
     const exactBucketSizes = new Map<number, number>([
       [1, 0],
       [2, 0],
       [3, 0],
-      [4, 0],
     ]);
     for (let weightRoll = 0; weightRoll < 100; weightRoll += 1) {
       let drawIdx = 0;
@@ -1386,9 +1394,8 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(exactBucketSizes).toEqual(
       new Map([
         [1, 10],
-        [2, 45],
-        [3, 35],
-        [4, 10],
+        [2, 50],
+        [3, 40],
       ]),
     );
 
@@ -1396,10 +1403,9 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     for (const [sizeStr, weightRollSample] of [
       ['1', 0],
       ['2', 10],
-      ['3', 55],
-      ['4', 90],
+      ['3', 60],
     ] as const) {
-      const size = Number(sizeStr) as 1 | 2 | 3 | 4;
+      const size = Number(sizeStr) as 1 | 2 | 3;
       const subsets = MULTI_CORRECT_SUBSETS_BY_SIZE[size];
       const counts = new Map<string, number>([
         ['A', 0],
@@ -1422,8 +1428,8 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
       expect(uniqueCounts.size).toBe(1);
     }
 
-    // Empirical crypto.randomInt check across 4000 draws matches 10% / 45% / 35% / 10% with balanced A-D
-    const liveSizes = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    // Empirical crypto.randomInt check across 4000 draws matches 10% / 50% / 40% with balanced A-D
+    const liveSizes = { 1: 0, 2: 0, 3: 0 };
     const liveKeyFreq = { A: 0, B: 0, C: 0, D: 0 };
     const liveSingleCounts = new Set<string>();
     const totalSamples = 4000;
@@ -1434,7 +1440,7 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
         );
       }
       const multi = rollTargetAnswerLayout({ questionType: 'multi_correct' }).targetCorrectKeys!;
-      const len = multi.length as 1 | 2 | 3 | 4;
+      const len = multi.length as 1 | 2 | 3;
       liveSizes[len] += 1;
       for (const k of multi) {
         liveKeyFreq[k] += 1;
@@ -1443,16 +1449,14 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(liveSingleCounts).toEqual(new Set(['A', 'B', 'C', 'D']));
     expect(liveSizes[1] / totalSamples).toBeGreaterThan(0.06);
     expect(liveSizes[1] / totalSamples).toBeLessThan(0.14);
-    expect(liveSizes[2] / totalSamples).toBeGreaterThan(0.39);
-    expect(liveSizes[2] / totalSamples).toBeLessThan(0.51);
-    expect(liveSizes[3] / totalSamples).toBeGreaterThan(0.29);
-    expect(liveSizes[3] / totalSamples).toBeLessThan(0.41);
-    expect(liveSizes[4] / totalSamples).toBeGreaterThan(0.06);
-    expect(liveSizes[4] / totalSamples).toBeLessThan(0.14);
+    expect(liveSizes[2] / totalSamples).toBeGreaterThan(0.44);
+    expect(liveSizes[2] / totalSamples).toBeLessThan(0.56);
+    expect(liveSizes[3] / totalSamples).toBeGreaterThan(0.34);
+    expect(liveSizes[3] / totalSamples).toBeLessThan(0.46);
     for (const k of ANSWER_OPTION_KEYS) {
       const rate = liveKeyFreq[k] / totalSamples;
-      expect(rate).toBeGreaterThan(0.55);
-      expect(rate).toBeLessThan(0.67);
+      expect(rate).toBeGreaterThan(0.52);
+      expect(rate).toBeLessThan(0.63);
     }
 
     // Paragraph rolls a targetCorrectKey per single-choice sub-question, skipping numerical sub-questions
@@ -1499,7 +1503,7 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
       sub_branch: 'physics',
       question_type: 'numerical',
     });
-    const compInorganicMultiAll4 = createMockIdeationComposition({
+    const compInorganicMultiThreeKeys = createMockIdeationComposition({
       sub_branch: 'inorganic_chem',
       question_type: 'multi_correct',
     });
@@ -1600,14 +1604,14 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
         numerical_tolerance: { min: 3.9, max: 4.1 },
       }),
       createMockQuestionDraft({
-        batch_id: compInorganicMultiAll4.batchId,
+        batch_id: compInorganicMultiThreeKeys.batchId,
         sub_branch: 'inorganic_chem',
         subject: 'Chemistry',
-        chapter: compInorganicMultiAll4.chapter,
+        chapter: compInorganicMultiThreeKeys.chapter,
         question_type: 'multi_correct',
         verification_route: 'rag',
         declared_constants: {},
-        correct_answer: ['A', 'B', 'C', 'D'],
+        correct_answer: ['A', 'B', 'C'],
       }),
       createMockQuestionDraft({
         batch_id: compInorganicMultiSingleKey.batchId,
@@ -1666,7 +1670,7 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     // call 0 single_choice -> 2 ('C')
     // call 2 multi_correct -> weight=20 (size 2), subset=4 (['B', 'D'])
     // call 3 paragraph -> 1 ('B'), 2 ('C')
-    // call 5 RAG multi_correct -> weight=95 (size 4), subset=0 (['A', 'B', 'C', 'D'])
+    // call 5 RAG multi_correct -> weight=95 (size 3), subset=0 (['A', 'B', 'C'])
     // call 6 RAG multi_correct -> weight=3 (size 1), subset=2 (['C'])
     const fallbackIndices = [2, 20, 4, 1, 2, 95, 0, 3, 2];
     let fallbackCursor = 0;
@@ -1723,9 +1727,9 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
       sandboxOutput: { ok: true },
       diagramSvg: null,
     });
-    // 5: generateRagQuestion: multi_correct (rolled size 4 -> ['A', 'B', 'C', 'D'])
+    // 5: generateRagQuestion: multi_correct (rolled size 3 -> ['A', 'B', 'C'])
     await providers.generator.generateRagQuestion({
-      composition: compInorganicMultiAll4,
+      composition: compInorganicMultiThreeKeys,
     });
     // 6: generateRagQuestion: multi_correct (rolled size 1 -> ['C'])
     await providers.generator.generateRagQuestion({
@@ -1765,7 +1769,9 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(capturedCalls[1]!.contents.targetCorrectKey).toBe('D');
 
     // 2: multi_correct size 2 -> ['B', 'D']
-    expect(capturedCalls[2]!.systemInstruction).toBe(capturedCalls[0]!.systemInstruction);
+    // compMulti is physical_chem, so it also carries the chemistry depth rules
+    expect(capturedCalls[0]!.systemInstruction).not.toContain('CHEMISTRY DEPTH RULES');
+    expect(capturedCalls[2]!.systemInstruction).toContain('CHEMISTRY DEPTH RULES');
     expect(String(capturedCalls[2]!.contents.target_layout_instruction)).toContain(
       'Target Answer Layout (multi_correct)',
     );
@@ -1803,20 +1809,17 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
     expect(capturedCalls[4]!.contents.targetCorrectKey).toBeUndefined();
     expect(capturedCalls[4]!.contents.targetCorrectKeys).toBeUndefined();
 
-    // 5: RAG synthesis multi_correct size 4 -> ['A', 'B', 'C', 'D']
+    // 5: RAG synthesis multi_correct size 3 -> ['A', 'B', 'C']
     expect(String(capturedCalls[5]!.contents.target_layout_instruction)).toContain(
       'Target Answer Layout (multi_correct)',
     );
     expect(String(capturedCalls[5]!.contents.target_layout_instruction)).toContain(
-      'targetCorrectKeys=["A","B","C","D"]',
+      'targetCorrectKeys=["A","B","C"]',
     );
     expect(String(capturedCalls[5]!.contents.target_layout_instruction)).toContain(
-      'ALL four statements',
-    );
-    expect(String(capturedCalls[5]!.contents.target_layout_instruction)).not.toContain(
       'refute the remaining option',
     );
-    expect(capturedCalls[5]!.contents.targetCorrectKeys).toEqual(['A', 'B', 'C', 'D']);
+    expect(capturedCalls[5]!.contents.targetCorrectKeys).toEqual(['A', 'B', 'C']);
 
     // 6: RAG synthesis multi_correct size 1 -> ['C']
     expect(capturedCalls[6]!.systemInstruction).toBe(capturedCalls[5]!.systemInstruction);
@@ -2179,6 +2182,9 @@ describe('Strict Gemini JSON output contracts & CLI option parsing', () => {
             detected_banned_topics: [],
             multi_concept_depth_score: 9,
             distractor_quality_score: 9,
+            linked_concepts: ['Energy conservation', 'Rolling constraint'],
+            is_pure_recall: false,
+            gives_away_answer: false,
             passed: true,
             rationale: 'Ok.',
           }),
@@ -3335,6 +3341,9 @@ describe('Vertex AI Flex PayGo support & billing multipliers', () => {
       detected_banned_topics: [],
       multi_concept_depth_score: 8,
       distractor_quality_score: 8,
+      linked_concepts: ['Energy conservation', 'Rolling constraint'],
+      is_pure_recall: false,
+      gives_away_answer: false,
       passed: true,
       rationale: 'Consistent and strictly within JEE Advanced syllabus.',
     });

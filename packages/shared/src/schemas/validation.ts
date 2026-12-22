@@ -115,6 +115,9 @@ export const SyllabusQualityGateResultSchema = z
     detected_banned_topics: z.array(z.string().trim().min(1)).default([]),
     multi_concept_depth_score: z.number().min(1).max(10),
     distractor_quality_score: z.number().min(1).max(10),
+    linked_concepts: z.array(z.string().trim().min(1)),
+    is_pure_recall: z.boolean(),
+    gives_away_answer: z.boolean(),
     passed: z.boolean(),
     rationale: z.string().trim().min(1),
   })

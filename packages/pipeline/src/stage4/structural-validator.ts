@@ -14,6 +14,7 @@ import {
   assertCleanStandaloneSvg,
 } from '../stage3/diagram-synthesizer.js';
 import type { ValidationGateLogWriter } from '../stage3/vlm-consistency-gate.js';
+import { haveRepeatedAnswerLetter } from '../llm/provider.js';
 
 export class StructuralValidationError extends Error {
   readonly retryable = false as const;
@@ -1107,6 +1108,16 @@ function checkDeclaredConstants(rawDraft: Record<string, unknown>): string[] {
   return errors;
 }
 
+function areAllOptionsCorrect(
+  options: readonly { key: string }[],
+  correctAnswer: unknown,
+): boolean {
+  return (
+    Array.isArray(correctAnswer) &&
+    options.every((option) => correctAnswer.includes(option.key))
+  );
+}
+
 function checkOptionsAndTolerance(draft: QuestionDraft): string[] {
   const errors: string[] = [];
   const requiresDistractorVerification =
@@ -1125,6 +1136,13 @@ function checkOptionsAndTolerance(draft: QuestionDraft): string[] {
     case 'multi_correct': {
       if (!Array.isArray(draft.options) || draft.options.length < 2) {
         errors.push(`${draft.question_type} requires at least 2 options`);
+      } else if (
+        draft.question_type === 'multi_correct' &&
+        areAllOptionsCorrect(draft.options, draft.correct_answer)
+      ) {
+        errors.push(
+          'multi_correct has every option marked correct; at least one option must be a false distractor',
+        );
       }
       break;
     }
@@ -1202,9 +1220,22 @@ function checkOptionsAndTolerance(draft: QuestionDraft): string[] {
                 errors.push(
                   `paragraph multi_correct sub_question "${sub.id}" answers missing from options`,
                 );
+              } else if (areAllOptionsCorrect(sub.options, ans)) {
+                errors.push(
+                  `paragraph multi_correct sub_question "${sub.id}" has every option marked correct; at least one option must be a false distractor`,
+                );
               }
             }
           }
+        }
+        const singleChoiceKeys = parsed.data.sub_questions
+          .filter((sub) => sub.question_type === 'single_choice')
+          .map((sub) => answers[sub.id])
+          .filter((ans): ans is string => typeof ans === 'string');
+        if (haveRepeatedAnswerLetter(singleChoiceKeys)) {
+          errors.push(
+            `paragraph single_choice answers are all "${singleChoiceKeys[0]}"; reorder the options of at least one sub-question so the answers use different letters, updating its correct_answer, solution references, and (for sympy/rdkit) updatedVerificationSpec`,
+          );
         }
       }
       break;
