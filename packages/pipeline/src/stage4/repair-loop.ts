@@ -396,6 +396,11 @@ export function extractRepairFeedback(errorOrFailure: unknown): RepairFeedback {
           : null,
       solverLogs: {
         quality_score: errorOrFailure.result.quality_score,
+        multi_concept_depth_score: errorOrFailure.result.multi_concept_depth_score,
+        distractor_quality_score: errorOrFailure.result.distractor_quality_score,
+        linked_concepts: errorOrFailure.result.linked_concepts,
+        is_pure_recall: errorOrFailure.result.is_pure_recall,
+        gives_away_answer: errorOrFailure.result.gives_away_answer,
         syllabus_verified: errorOrFailure.result.syllabus_verified,
         detected_banned_topics: errorOrFailure.result.detected_banned_topics,
         rationale: errorOrFailure.result.rationale,

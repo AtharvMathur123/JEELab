@@ -65,6 +65,11 @@ import {
   type WrapProseInput,
 } from './provider.js';
 import {
+  QUALITY_JUDGE_RUBRIC,
+  buildChemistryDepthInstructions,
+  buildQualityJudgePayload,
+} from './quality-rubric.js';
+import {
   PHYSICS_DIAGRAM_PRIMITIVES_CONTRACT,
   PLOT_2D_PRIMITIVES_CONTRACT,
   isMathGraphEligibleChapter,
@@ -680,6 +685,17 @@ export function resolveSolutionConsistencyModel(configuredJudgeModel: string): s
 }
 
 /**
+ * Upgrades the quality judge away from `flash-lite` models: in the 2026-12-23
+ * check against hand-rated published questions, flash-lite passed a routine
+ * all-options-correct question that `gemini-3.8-flash` rejected.
+ */
+export function resolveQualityJudgeModel(configuredJudgeModel: string): string {
+  return /flash-lite/i.test(configuredJudgeModel.trim())
+    ? 'gemini-3.8-flash'
+    : configuredJudgeModel;
+}
+
+/**
  * Extracts literal `<text>` caption strings from an SVG diagram cleanly without
  * forwarding raw `<svg>` markup to text prompts.
  */
@@ -966,9 +982,6 @@ function buildTargetAnswerLayoutInstruction(
   ) {
     const keysJson = JSON.stringify(layout.targetCorrectKeys);
     const keysList = layout.targetCorrectKeys.join(', ');
-    if (layout.targetCorrectKeys.length === 4) {
-      return `Target Answer Layout (multi_correct): Populate options A, B, C, D such that ALL four statements in targetCorrectKeys=${keysJson} (all 4 options) are correct, and set correct_answer=${keysJson}. Write "solution" and "solution_steps" to rigorously prove every option (${keysList}) true and conclude with options ${keysList}.`;
-    }
     const trueCount = layout.targetCorrectKeys.length;
     const falseCount = 4 - trueCount;
     return `Target Answer Layout (multi_correct): Populate options A, B, C, D such that ONLY targetCorrectKeys=${keysJson} (${trueCount} correct option${trueCount === 1 ? '' : 's'}) ${trueCount === 1 ? 'is a true statement' : 'are true statements'} and the remaining ${falseCount} option${falseCount === 1 ? '' : 's'} ${falseCount === 1 ? 'is a false misconception-driven distractor' : 'are false misconception-driven distractors'}, and set correct_answer=${keysJson} (always an array of keys, even for 1 key). Write "solution" and "solution_steps" to prove each key in ${keysList} true, explicitly refute the remaining option(s), and conclude with options ${keysList}.`;
@@ -1155,6 +1168,7 @@ const QUESTION_DRAFT_CONTRACT = [
   '- JSON Escaping: Escape EVERY LaTeX backslash inside JSON string values as \\\\ (e.g. \\\\frac, \\\\theta, \\\\sqrt, \\\\text, \\\\left, \\\\right). Never emit single-backslash JSON escapes such as \\s, \\d, \\l, \\p, or non-hex \\u.',
   '- LaTeX Hygiene: Keep all delimiters balanced across statement, solution, solution_steps, and options. NEVER nest single $ inside $$...$$ display math blocks, NEVER nest \\(...\\) inside $...$, and NEVER leave \\left without a matching \\right (use \\right. when an invisible right delimiter is needed) inside the same math block.',
   '- Target Answer Placement: When targetCorrectKey, targetCorrectKeys, or targetSubQuestionKeys is specified, you MUST place the verified correct answer(s) at those exact key(s) rather than defaulting to "A", and match all solution/derivation references accordingly.',
+  '- At Least One False Option: multi_correct questions and paragraph multi_correct sub-questions MUST have at least one false option; NEVER make every option correct.',
   '- Paragraph Sub-Questions: When question_type="paragraph", options.sub_questions MUST contain at least 2 distinct sub-questions (q1 and q2, or more) built from the same shared passage.',
   '- Match-List Statement Rule: For question_type="match_list", keep "statement" strictly to the introductory prompt ONLY — NEVER put a LaTeX \\\\begin{array}, \\\\begin{tabular}, or Markdown table of List-I / List-II inside "statement", because the UI renders options.list_i and options.list_ii directly.',
 ].join('\n');
@@ -1174,6 +1188,8 @@ const REPAIR_DRAFT_PAYLOAD_CONTRACT = [
   '- Diagram Preservation Rule: When original_render_svg is true (or has_diagram=true), NEVER flip rdkit_payload.render_svg to false; always keep render_svg=true with sanitized starting-material stem_smiles / role="reactant" structures labeled "Compound 1", "Compound 2", "Compound 3". For Physics, Physical Chemistry, and Mathematics drafts with requires_diagram=true or has_diagram=true, NEVER strip diagram_primitives to null/empty or null out diagram_source when updating the model/draft.',
   '- LaTeX & JSON Hygiene (especially on stage4_structural failures): Escape every LaTeX backslash in JSON as \\\\, NEVER place single $ inside $$...$$ display blocks, and ensure every \\left has a matching \\right (or \\right.) inside the same math block.',
   '- Similarity Repair Rule (when failureStage is "stage4_similarity"): Light paraphrasing or tweaking numbers/labels is FORBIDDEN. You MUST replace the physical/chemical/mathematical scenario, apparatus, chemical species/reagents, or setup (for match_list, replace the majority of List-I and List-II items with distinct scenarios) and include a complete updatedVerificationSpec for sympy/rdkit routes.',
+  '- Quality Repair Rule (when failureStage is "stage4_syllabus_quality"): rewording is not a fix. Raise the reasoning depth by linking at least 2 concepts, or replace the setup, and remove any wording that gives the answer away. If the mathematics, chemistry, options, or answer changes, include a complete updatedVerificationSpec for sympy/rdkit routes.',
+  '- All-Correct Rule: a multi_correct question (or paragraph multi_correct sub-question) MUST have at least one false option. If every option is currently correct, turn at least one into a false misconception-driven distractor and update options, correct_answer, solution, and (for sympy/rdkit) updatedVerificationSpec together.',
   '',
   'QuestionDraft schema for "draft":',
   QUESTION_DRAFT_CONTRACT,
@@ -1199,13 +1215,16 @@ const VLM_CONSISTENCY_CONTRACT = [
 const SYLLABUS_QUALITY_GATE_CONTRACT = [
   'Return ONLY a raw JSON object matching this exact SyllabusQualityGateResult schema (no markdown fences):',
   '{',
+  '  "linked_concepts": ["<distinct concept the fastest solution genuinely needs>"] ([] if none),',
+  '  "is_pure_recall": <boolean>,',
+  '  "gives_away_answer": <boolean>,',
+  '  "rationale": "<non-empty explanation>",',
+  '  "multi_concept_depth_score": <number between 1 and 10>,',
+  '  "distractor_quality_score": <number between 1 and 10>,',
   '  "quality_score": <number between 1 and 10>,',
   '  "syllabus_verified": <boolean (false if any deleted or undergraduate-only topic is required)>,',
   '  "detected_banned_topics": ["<banned topic name>"] ([] if none),',
-  '  "multi_concept_depth_score": <number between 1 and 10>,',
-  '  "distractor_quality_score": <number between 1 and 10>,',
-  '  "passed": <boolean (MUST be false if syllabus_verified=false or detected_banned_topics is non-empty)>,',
-  '  "rationale": "<non-empty explanation>"',
+  '  "passed": <boolean (MUST be false if syllabus_verified=false, detected_banned_topics is non-empty, is_pure_recall=true, or gives_away_answer=true)>',
   '}',
 ].join('\n');
 
@@ -1793,6 +1812,7 @@ export function createGeminiProviders(
           composition: input.composition,
         });
       const subBranch = input.composition.sub_branch;
+      const chemistryDepthInstructions = buildChemistryDepthInstructions(subBranch);
       const isSympyDiagramBranch =
         subBranch === 'physics' || subBranch === 'physical_chem' || subBranch === 'math';
       const hasDiagram = Boolean(requiresDiagram && isSympyDiagramBranch);
@@ -1843,6 +1863,7 @@ export function createGeminiProviders(
             : ['Omit `diagram_primitives` (do not emit empty or placeholder diagrams).']),
           'When `target_layout_instruction` is provided in the user payload, follow it strictly.',
           ...diagramContracts,
+          ...chemistryDepthInstructions,
           '',
           VERIFICATION_MODEL_SPEC_CONTRACT,
           ...(recentScenariosBlock ? ['', recentScenariosBlock] : []),
@@ -2029,6 +2050,7 @@ export function createGeminiProviders(
           'Wrap the sandbox-verified mathematical/chemical model into a crisp JEE Advanced question with balanced LaTeX formatting, misconception-driven distractors, explicit declared constants, and step-by-step derivation matching the verified output exactly. Preserve numerical_tolerance, declared_constants, verification_script, and set diagram_source=null (the pipeline attaches any sandbox-rendered diagram automatically). Set distractors_verified=true. Escape all LaTeX backslashes as \\\\ in JSON strings, never nest $ inside $$...$$, and always pair every \\left with \\right (or \\right.).',
           'RDKit Compound Label Rule: Whenever modelSpec.verification_route="rdkit" and a stem diagram is rendered (has_diagram=true), you MUST refer to every drawn molecule in statement, options, and solution strictly using the sequential caption labels rendered by RDKit in rendered_diagram_labels ("Compound 1", "Compound 2", "Compound 3", etc., or explicit custom reactant label if set). NEVER rename them to "Compound P", "Compound X", or "Compound A".',
           'OPTION-KEY LOCK RULE (1-TO-1 MATCH REQUIRED): Whenever verified_option_key_map, option_key_lock_instruction, or target_layout_instruction is present in the user payload (including paragraph correct_keys), option letters (A, B, C, D) and correct_answer MUST match them 1-to-1 verbatim — NEVER re-order or re-letter choices in prose or solution.',
+          ...buildChemistryDepthInstructions(input.composition.sub_branch),
           '',
           QUESTION_DRAFT_CONTRACT,
         ].join('\n'),
@@ -2061,6 +2083,7 @@ export function createGeminiProviders(
         systemInstruction: [
           'Synthesize a JEE Advanced Inorganic Chemistry question strictly grounded in the provided NCERT chunks. All Inorganic Chemistry facts, reactions, color changes, and exceptions must come strictly from NCERT Class 11 & 12 textbooks — never from J.D. Lee or other reference books. Do not introduce ungrounded exceptions or out-of-NCERT content. Set verification_route="rag", subject="Chemistry", sub_branch="inorganic_chem", diagram_source=null, declared_constants={}, distractors_verified=true, verification_script="rag:<chunk_ids>", and verification_output={"grounded_chunks": [<chunk_ids>]}.',
           'When `target_layout_instruction` is provided in the user payload, follow that constraint strictly.',
+          ...buildChemistryDepthInstructions('inorganic_chem'),
           '',
           QUESTION_DRAFT_CONTRACT,
           ...(recentScenariosBlock ? ['', recentScenariosBlock] : []),
@@ -2200,8 +2223,9 @@ export function createGeminiProviders(
         role: 'repair',
         stage: repairStage,
         systemInstruction: [
-          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, structural LaTeX errors, similarity failure, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance and preserve the existing difficulty level. If repairing a VLM answer-leak rejection (organic_chem), remove target products/answers from stem_smiles / role="reactant" (keep them as role="product") and keep starting-material stem_smiles / role="reactant" with render_svg=true — NEVER flip rdkit_payload.render_svg to false when original_render_svg is true (or has_diagram=true). For Physics, Physical Chemistry, or Mathematics questions with requires_diagram=true or has_diagram=true, NEVER strip diagram_primitives from updatedVerificationSpec or delete the diagram; instead fix the diagram_primitives / plot_2d spec (using Unicode symbols, 20px-snapped circuits, and >=14px label offsets). For organic_chem (rdkit) drafts with a stem diagram, always populate non-empty rdkit_payload.steps if updatedVerificationSpec is supplied and always refer to each drawn molecule strictly by the EXACT RDKit caption label in rendered_diagram_labels ("Compound 1", "Compound 2", "Compound 3", etc., or explicit custom reactant label) — never rename them to "Compound P", "Compound X", or "Compound A". When repairing stage4_structural LaTeX errors, never nest single $ inside $$...$$ and always pair every \\left with \\right (or \\right.). When repairing stage4_similarity failures, replace the underlying physical/chemical scenario with a genuinely distinct setup instead of light paraphrasing. Always escape every backslash as \\\\ in JSON strings.',
+          'Repair the JEE Advanced draft using the exact sandbox traceback, VLM critique, structural LaTeX errors, similarity failure, or dual-solver discrepancy. Fix unstated assumptions, sign errors, or ambiguities without altering syllabus compliance and never lower the existing difficulty level. If repairing a VLM answer-leak rejection (organic_chem), remove target products/answers from stem_smiles / role="reactant" (keep them as role="product") and keep starting-material stem_smiles / role="reactant" with render_svg=true — NEVER flip rdkit_payload.render_svg to false when original_render_svg is true (or has_diagram=true). For Physics, Physical Chemistry, or Mathematics questions with requires_diagram=true or has_diagram=true, NEVER strip diagram_primitives from updatedVerificationSpec or delete the diagram; instead fix the diagram_primitives / plot_2d spec (using Unicode symbols, 20px-snapped circuits, and >=14px label offsets). For organic_chem (rdkit) drafts with a stem diagram, always populate non-empty rdkit_payload.steps if updatedVerificationSpec is supplied and always refer to each drawn molecule strictly by the EXACT RDKit caption label in rendered_diagram_labels ("Compound 1", "Compound 2", "Compound 3", etc., or explicit custom reactant label) — never rename them to "Compound P", "Compound X", or "Compound A". When repairing stage4_structural LaTeX errors, never nest single $ inside $$...$$ and always pair every \\left with \\right (or \\right.). When repairing stage4_similarity failures, replace the underlying physical/chemical scenario with a genuinely distinct setup instead of light paraphrasing. Always escape every backslash as \\\\ in JSON strings.',
           'OPTION-KEY LOCK RULE (1-TO-1 MATCH REQUIRED): Whenever verified_option_key_map or option_key_lock_instruction is present in the user payload, align options and correct_answer in draft back to verified_option_key_map / previousDraft.verification_output 1-to-1 verbatim rather than re-lettering in prose.',
+          ...buildChemistryDepthInstructions(subBranch),
           ...(repairDiagramContracts.length > 0 ? ['', ...repairDiagramContracts] : []),
           '',
           REPAIR_DRAFT_PAYLOAD_CONTRACT,
@@ -2376,18 +2400,19 @@ export function createGeminiProviders(
 
     evaluateQualityAndSyllabus(input: QualitySyllabusJudgeInput, ctx?: LlmCallContext) {
       return invokeStructured({
-        model: models.judge,
+        model: resolveQualityJudgeModel(models.judge),
         role: 'judge',
         stage: 'stage4_syllabus_quality_gate',
         systemInstruction: [
-          'Score this JEE Advanced question (1-10) on multi-concept depth and misconception-driven distractor quality. Explicitly verify it remains strictly within the current JEE Advanced syllabus and reject any solution needing elliptic integrals, PDEs, transistors, or undergraduate-only theorems. For Inorganic Chemistry questions, flag and reject (set syllabus_verified=false, passed=false, and list the offending topic in detected_banned_topics) any question that relies on out-of-NCERT / J.D. Lee-only facts or exceptions (all facts, reactions, color changes, and exceptions must come strictly from NCERT Class 11 & 12 textbooks).',
+          QUALITY_JUDGE_RUBRIC,
+          '',
+          'Syllabus: "chapter" was already chosen from the approved JEE Advanced syllabus list, so NEVER reject a question because of its chapter (for example Solid State or s-Block Elements, which JEE Advanced still includes even though JEE Main dropped them). Check only whether the solution itself remains strictly within the current JEE Advanced syllabus, and reject any solution needing elliptic integrals, PDEs, transistors, or undergraduate-only theorems. For Inorganic Chemistry questions, flag and reject (set syllabus_verified=false, passed=false, and list the offending topic in detected_banned_topics) any question that relies on out-of-NCERT / J.D. Lee-only facts or exceptions (all facts, reactions, color changes, and exceptions must come strictly from NCERT Class 11 & 12 textbooks).',
           '',
           SYLLABUS_QUALITY_GATE_CONTRACT,
         ].join('\n'),
-        contents: JSON.stringify({
-          ...(stripSvgPayloadsForPrompt(input.draft) as Record<string, unknown>),
-          has_diagram: Boolean(input.draft.diagram_source),
-        }),
+        contents: JSON.stringify(
+          stripSvgPayloadsForPrompt(buildQualityJudgePayload(input.draft)),
+        ),
         schema: SyllabusQualityGateResultSchema,
         temperature: 0.1,
         ctx,

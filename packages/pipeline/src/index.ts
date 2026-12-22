@@ -134,6 +134,7 @@ export {
   resolveExpectedRdkitStemLabels,
   resolveMaxOutputTokensForStage,
   resolveRepairModelAndStage,
+  resolveQualityJudgeModel,
   resolveSolutionConsistencyModel,
   resolveThinkingBudgetForStage,
   resolveThinkingConfigForStage,

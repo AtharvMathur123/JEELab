@@ -642,6 +642,9 @@ export function createMockProviders(
             detected_banned_topics: bannedMatches.map((m) => m.topic),
             multi_concept_depth_score: 8.5,
             distractor_quality_score: 8.5,
+            linked_concepts: ['Concept one', 'Concept two'],
+            is_pure_recall: false,
+            gives_away_answer: false,
             passed: bannedMatches.length === 0,
             rationale:
               bannedMatches.length === 0

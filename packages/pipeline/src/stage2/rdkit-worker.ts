@@ -22,6 +22,8 @@ import {
   deriveTargetLayoutFromOptionKeyMap,
   extractVerifiedOptionKeyMap,
   getParagraphCorrectAnswerMismatch,
+  ALL_OPTIONS_CORRECT_MESSAGE,
+  isAllOptionsCorrectLayout,
   rollTargetAnswerLayout,
   type LlmResponseMetadata,
   type PipelineProviders,
@@ -312,6 +314,12 @@ export async function executeRdkitModelVerificationAndWrapProse(params: {
     modelSpec.question_type,
     verifiedOptionKeyMap,
   );
+  if (isAllOptionsCorrectLayout(lockedLayout)) {
+    throw new RdkitVerificationError(ALL_OPTIONS_CORRECT_MESSAGE, {
+      failureStage: 'stage2_rdkit_sandbox',
+      errorType: 'DistractorEquivalenceError',
+    });
+  }
   const answerLayout =
     lockedLayout ??
     rollTargetAnswerLayout({

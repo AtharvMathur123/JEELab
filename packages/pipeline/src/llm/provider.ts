@@ -99,21 +99,20 @@ export type AnswerOptionKey = (typeof ANSWER_OPTION_KEYS)[number];
 /**
  * JEE Advanced `multi_correct` cardinality weights (sum = 100):
  * - 10% size 1 (4 combinations)
- * - 45% size 2 (6 combinations)
- * - 35% size 3 (4 combinations)
- * - 10% size 4 (1 combination)
- * Sampling uniformly within each cardinality yields identical 61.25% marginal
+ * - 50% size 2 (6 combinations)
+ * - 40% size 3 (4 combinations)
+ * All four correct is never rolled: with no false option nothing tests a misconception.
+ * Sampling uniformly within each cardinality yields identical 57.5% marginal
  * inclusion probability for every key in `['A', 'B', 'C', 'D']` with zero 'A' bias.
  */
 export const MULTI_CORRECT_CARDINALITY_WEIGHTS = [
   { size: 1 as const, weight: 10 },
-  { size: 2 as const, weight: 45 },
-  { size: 3 as const, weight: 35 },
-  { size: 4 as const, weight: 10 },
+  { size: 2 as const, weight: 50 },
+  { size: 3 as const, weight: 40 },
 ] as const;
 
 export const MULTI_CORRECT_SUBSETS_BY_SIZE: Record<
-  1 | 2 | 3 | 4,
+  1 | 2 | 3,
   readonly (readonly AnswerOptionKey[])[]
 > = {
   1: [['A'], ['B'], ['C'], ['D']],
@@ -131,14 +130,12 @@ export const MULTI_CORRECT_SUBSETS_BY_SIZE: Record<
     ['A', 'C', 'D'],
     ['B', 'C', 'D'],
   ],
-  4: [['A', 'B', 'C', 'D']],
 };
 
 export const MULTI_CORRECT_KEY_COMBINATIONS: readonly (readonly AnswerOptionKey[])[] = [
   ...MULTI_CORRECT_SUBSETS_BY_SIZE[1],
   ...MULTI_CORRECT_SUBSETS_BY_SIZE[2],
   ...MULTI_CORRECT_SUBSETS_BY_SIZE[3],
-  ...MULTI_CORRECT_SUBSETS_BY_SIZE[4],
 ];
 
 const TOTAL_CARDINALITY_WEIGHT = MULTI_CORRECT_CARDINALITY_WEIGHTS.reduce(
@@ -151,7 +148,7 @@ function pickWeightedMultiCorrectSubset(
 ): readonly AnswerOptionKey[] {
   const weightRoll = pickIndex(TOTAL_CARDINALITY_WEIGHT);
   let cumulative = 0;
-  let chosenSize: 1 | 2 | 3 | 4 = 2;
+  let chosenSize: 1 | 2 | 3 = 2;
   for (const bucket of MULTI_CORRECT_CARDINALITY_WEIGHTS) {
     cumulative += bucket.weight;
     if (weightRoll < cumulative) {
@@ -169,15 +166,32 @@ export interface TargetAnswerLayout {
   targetSubQuestionKeys?: Record<string, AnswerOptionKey>;
 }
 
+/** True when a sandbox-locked multi_correct layout leaves no false option. */
+export function isAllOptionsCorrectLayout(layout: TargetAnswerLayout | null): boolean {
+  return layout?.targetCorrectKeys?.length === ANSWER_OPTION_KEYS.length;
+}
+
+export const ALL_OPTIONS_CORRECT_MESSAGE =
+  'multi_correct verification model marks every option correct; make at least one option a false misconception-driven distractor in options_preview, RESULT["options"] / options_smiles, and the correct answer list';
+
+/** Fewest single-choice sub-questions for which one shared answer letter is a giveaway. */
+export const MIN_REPEATED_ANSWER_LETTERS = 3;
+
+/** True when 3 or more single-choice answers in one paragraph all use the same letter. */
+export function haveRepeatedAnswerLetter(keys: readonly string[]): boolean {
+  return keys.length >= MIN_REPEATED_ANSWER_LETTERS && new Set(keys).size === 1;
+}
+
 const SINGLE_KEY_SET = new Set<string>(ANSWER_OPTION_KEYS);
 const DEFAULT_PARAGRAPH_SUB_IDS = ['q1', 'q2', 'q3'] as const;
 
 /**
  * Rolls an unbiased uniform target answer layout before prose wrapping or RAG synthesis:
  * - `single_choice` / `match_list`: uniform from `['A', 'B', 'C', 'D']`
- * - `multi_correct`: weighted cardinality (10% size 1, 45% size 2, 35% size 3, 10% size 4),
+ * - `multi_correct`: weighted cardinality (10% size 1, 50% size 2, 40% size 3),
  *   uniform across all combinations of that size from `['A', 'B', 'C', 'D']`
- * - `paragraph`: uniform `targetCorrectKey` from `['A', 'B', 'C', 'D']` per single-choice sub-question
+ * - `paragraph`: uniform `targetCorrectKey` from `['A', 'B', 'C', 'D']` per single-choice sub-question,
+ *   re-lettering the last one when 3 or more would otherwise all share a letter
  * - `numerical`: `{}` (no option keys)
  */
 export function rollTargetAnswerLayout(params: {
@@ -249,6 +263,15 @@ export function rollTargetAnswerLayout(params: {
         for (const subId of DEFAULT_PARAGRAPH_SUB_IDS) {
           targetSubQuestionKeys[subId] = rollSingleKey();
         }
+      }
+
+      if (haveRepeatedAnswerLetter(Object.values(targetSubQuestionKeys))) {
+        const subIds = Object.keys(targetSubQuestionKeys);
+        const lastId = subIds[subIds.length - 1]!;
+        const otherKeys = ANSWER_OPTION_KEYS.filter(
+          (key) => key !== targetSubQuestionKeys[lastId],
+        );
+        targetSubQuestionKeys[lastId] = otherKeys[pickIndex(otherKeys.length)]!;
       }
 
       return { targetSubQuestionKeys };
